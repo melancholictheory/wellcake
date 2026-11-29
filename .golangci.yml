@@ -34,13 +34,13 @@ linters:
           - lll
         path: api/*
       - linters:
-          - dupl
           - lll
         path: internal/*
       # Test data tables (struct literals, fixtures) routinely exceed 120 cols
       # and repeat fixture names (cluster/pod/user); wrapping or hoisting them
       # to consts hurts readability more than it helps.
       - linters:
+          - dupl
           - lll
           - goconst
         path: _test\.go

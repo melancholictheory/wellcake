@@ -68,6 +68,8 @@ type ValkeyClusterReconciler struct {
 	// ValkeyDialer opens connections to Valkey and Sentinel pods. Nil defaults
 	// to valkey.Dial; tests inject a mock or RESP-server dialer here.
 	ValkeyDialer valkey.Dialer
+
+	telemetry telemetryState
 }
 
 // +kubebuilder:rbac:groups=cache.wellcake.io,resources=valkeyclusters,verbs=get;list;watch;create;update;patch;delete
@@ -798,7 +800,7 @@ func (r *ValkeyClusterReconciler) handleDeletion(ctx context.Context, vc *cachev
 
 	// Drop this cluster's telemetry samples and metric series so neither leaks
 	// for the rest of the operator's lifetime.
-	forgetTelemetry(vc)
+	r.forgetTelemetry(vc)
 
 	controllerutil.RemoveFinalizer(vc, finalizerName)
 	return r.Update(ctx, vc)

@@ -26,65 +26,57 @@ func TestPodThreadUtilization(t *testing.T) {
 	const host = "u-0.h.ns.svc.cluster.local"
 	key := vc.Namespace + "/" + vc.Name + "/" + host
 
-	reset := func() {
-		threadSamplesMu.Lock()
-		delete(threadSamples, key)
-		threadSamplesMu.Unlock()
+	baseTime := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	newState := func() *telemetryState {
+		return &telemetryState{now: func() time.Time { return baseTime }}
 	}
 	// seed a previous sample `ago` in the past with the given cumulative active time
-	seed := func(ago time.Duration, active float64) {
-		threadSamplesMu.Lock()
-		threadSamples[key] = threadSample{at: time.Now().Add(-ago), activeUsec: active, threads: 2}
-		threadSamplesMu.Unlock()
+	seed := func(ago time.Duration, active float64) *telemetryState {
+		s := newState()
+		s.threadSamples = map[string]threadSample{
+			key: {at: baseTime.Add(-ago), activeUsec: active, threads: 2},
+		}
+		return s
 	}
 
 	// A server without the 9.1 fields reports nothing at all.
-	reset()
-	if _, ok := podThreadUtilization(vc, host, map[string]string{"role": "master"}); ok {
+	if _, ok := newState().podThreadUtilization(vc, host, map[string]string{"role": "master"}); ok {
 		t.Fatal("absent active-time fields must not report utilization")
 	}
 
 	// The first sample only primes the cache.
-	reset()
 	first := map[string]string{"used_active_time_main_thread": "1000000"}
-	if _, ok := podThreadUtilization(vc, host, first); ok {
+	if _, ok := newState().podThreadUtilization(vc, host, first); ok {
 		t.Fatal("first sample must not report a rate")
 	}
 
 	// Two threads, 50% busy over 10s => delta 10s of thread-time = 1e7 usec.
-	reset()
-	seed(10*time.Second, 0)
 	half := map[string]string{
 		"used_active_time_main_thread": "5000000",
 		"used_active_time_io_thread_1": "5000000",
 	}
-	got, ok := podThreadUtilization(vc, host, half)
+	got, ok := seed(10*time.Second, 0).podThreadUtilization(vc, host, half)
 	if !ok {
 		t.Fatal("second sample must report a rate")
 	}
-	if got < 0.4 || got > 0.6 {
-		t.Fatalf("utilization = %v, want ~0.5", got)
+	if got != 0.5 {
+		t.Fatalf("utilization = %v, want 0.5", got)
 	}
 
 	// A counter reset (pod restart) must not produce a bogus negative/huge rate.
-	reset()
-	seed(10*time.Second, 9_000_000_000)
-	if _, ok := podThreadUtilization(vc, host, half); ok {
+	if _, ok := seed(10*time.Second, 9_000_000_000).podThreadUtilization(vc, host, half); ok {
 		t.Fatal("counter reset must not report a rate")
 	}
 
 	// Saturated threads clamp to 1, never above.
-	reset()
-	seed(1*time.Second, 0)
 	busy := map[string]string{
 		"used_active_time_main_thread": "9000000",
 		"used_active_time_io_thread_1": "9000000",
 	}
-	got, ok = podThreadUtilization(vc, host, busy)
+	got, ok = seed(1*time.Second, 0).podThreadUtilization(vc, host, busy)
 	if !ok || got != 1 {
 		t.Fatalf("utilization = %v (ok=%v), want clamped to 1", got, ok)
 	}
-	reset()
 }
 
 // The groups that must not share a zone: one per shard for Cluster (from the
@@ -147,11 +139,6 @@ func TestCheckZoneColocation(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			// zone lookups are cached process-wide; keep cases independent
-			nodeZoneMu.Lock()
-			nodeZoneCache = map[string]zoneEntry{}
-			nodeZoneMu.Unlock()
-
 			vc := minimalCR()
 			vc.Namespace, vc.Name = "ns", "z"+tc.name[:1]
 			vc.Spec.Replicas = int32(len(tc.zones))

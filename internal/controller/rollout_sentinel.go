@@ -285,11 +285,13 @@ type handoverTimings struct {
 	poll    time.Duration
 }
 
-var sentinelHandoverTimings = handoverTimings{
-	pause:   15 * time.Second,
-	catchUp: 5 * time.Second,
-	promote: 8 * time.Second,
-	poll:    100 * time.Millisecond,
+func defaultSentinelHandoverTimings() handoverTimings {
+	return handoverTimings{
+		pause:   15 * time.Second,
+		catchUp: 5 * time.Second,
+		promote: 8 * time.Second,
+		poll:    100 * time.Millisecond,
+	}
 }
 
 // sentinelHandover hands the master over to a replica without losing the
@@ -316,7 +318,7 @@ func (r *ValkeyClusterReconciler) sentinelHandover(ctx context.Context, vc *cach
 		}
 	}
 	failover := func() error { return r.issueSentinelFailover(ctx, vc, dialer) }
-	return handOverMaster(ctx, dial, failover, masterHost, replicaHosts, port, sentinelHandoverTimings)
+	return handOverMaster(ctx, dial, failover, masterHost, replicaHosts, port, defaultSentinelHandoverTimings())
 }
 
 // handOverMaster runs the handover described on sentinelHandover. dial and

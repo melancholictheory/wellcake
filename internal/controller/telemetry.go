@@ -66,11 +66,6 @@ type threadSample struct {
 	threads    int
 }
 
-var (
-	threadSamplesMu sync.Mutex
-	threadSamples   = map[string]threadSample{}
-)
-
 // nodeZoneTTL bounds how long a node's zone label is trusted. Zone labels are
 // effectively immutable, so a long TTL keeps the zone check from adding API
 // traffic proportional to fleet size x reconcile rate.
@@ -81,22 +76,38 @@ type zoneEntry struct {
 	at   time.Time
 }
 
-var (
+// telemetryState holds per-reconciler in-memory caches for thread utilization
+// deltas and node zone lookups. Zero value is ready for use; keeping state on
+// the reconciler instead of package globals isolates tests and avoids cross-
+// instance interference.
+type telemetryState struct {
+	threadSamplesMu sync.Mutex
+	threadSamples   map[string]threadSample
+
 	nodeZoneMu    sync.Mutex
-	nodeZoneCache = map[string]zoneEntry{}
-)
+	nodeZoneCache map[string]zoneEntry
+
+	now func() time.Time
+}
+
+func (s *telemetryState) currentTime() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
+}
 
 // forgetTelemetry drops a deleted cluster's samples and metric series so neither
 // leaks for the operator's lifetime.
-func forgetTelemetry(vc *cachev1beta1.ValkeyCluster) {
+func (r *ValkeyClusterReconciler) forgetTelemetry(vc *cachev1beta1.ValkeyCluster) {
 	prefix := vc.Namespace + "/" + vc.Name + "/"
-	threadSamplesMu.Lock()
-	for k := range threadSamples {
+	r.telemetry.threadSamplesMu.Lock()
+	for k := range r.telemetry.threadSamples {
 		if strings.HasPrefix(k, prefix) {
-			delete(threadSamples, k)
+			delete(r.telemetry.threadSamples, k)
 		}
 	}
-	threadSamplesMu.Unlock()
+	r.telemetry.threadSamplesMu.Unlock()
 	tlsCertExpiryGauge.DeleteLabelValues(vc.Namespace, vc.Name)
 	threadUtilGauge.DeleteLabelValues(vc.Namespace, vc.Name)
 	zoneColocatedGauge.DeleteLabelValues(vc.Namespace, vc.Name)
@@ -131,7 +142,7 @@ func (r *ValkeyClusterReconciler) collectValkeyTelemetry(ctx context.Context, vc
 				minExpiry, haveExpiry = v, true
 			}
 		}
-		if u, ok := podThreadUtilization(vc, host, info); ok && (!haveUtil || u > maxUtil) {
+		if u, ok := r.telemetry.podThreadUtilization(vc, host, info); ok && (!haveUtil || u > maxUtil) {
 			maxUtil, haveUtil = u, true
 		}
 	}
@@ -148,18 +159,18 @@ func (r *ValkeyClusterReconciler) collectValkeyTelemetry(ctx context.Context, vc
 // utilization ratio using the delta since this pod's previous sample. Reports
 // ok=false on the first sample, on a counter reset (pod restart), and on servers
 // that don't publish the fields.
-func podThreadUtilization(vc *cachev1beta1.ValkeyCluster, host string, info map[string]string) (float64, bool) {
+func (s *telemetryState) podThreadUtilization(vc *cachev1beta1.ValkeyCluster, host string, info map[string]string) (float64, bool) {
 	active, threads := 0.0, 0
 	if v, ok := infoFloat(info, "used_active_time_main_thread"); ok {
 		active, threads = active+v, threads+1
 	}
 	// Scan by prefix rather than an index range: the io-thread numbering is not
 	// contractual.
-	for k, s := range info {
+	for k, val := range info {
 		if !strings.HasPrefix(k, "used_active_time_io_thread_") {
 			continue
 		}
-		if v, err := strconv.ParseFloat(s, 64); err == nil {
+		if v, err := strconv.ParseFloat(val, 64); err == nil {
 			active, threads = active+v, threads+1
 		}
 	}
@@ -168,11 +179,14 @@ func podThreadUtilization(vc *cachev1beta1.ValkeyCluster, host string, info map[
 	}
 
 	key := vc.Namespace + "/" + vc.Name + "/" + host
-	now := time.Now()
-	threadSamplesMu.Lock()
-	prev, seen := threadSamples[key]
-	threadSamples[key] = threadSample{at: now, activeUsec: active, threads: threads}
-	threadSamplesMu.Unlock()
+	now := s.currentTime()
+	s.threadSamplesMu.Lock()
+	if s.threadSamples == nil {
+		s.threadSamples = map[string]threadSample{}
+	}
+	prev, seen := s.threadSamples[key]
+	s.threadSamples[key] = threadSample{at: now, activeUsec: active, threads: threads}
+	s.threadSamplesMu.Unlock()
 
 	if !seen {
 		return 0, false
@@ -287,10 +301,10 @@ func (r *ValkeyClusterReconciler) podZones(ctx context.Context, vc *cachev1beta1
 // namespace-scoped; the uncached path just returns a clean 403 instead. The TTL
 // cache keeps that from costing an API call per node per reconcile.
 func (r *ValkeyClusterReconciler) nodeZone(ctx context.Context, name string) (string, error) {
-	now := time.Now()
-	nodeZoneMu.Lock()
-	e, ok := nodeZoneCache[name]
-	nodeZoneMu.Unlock()
+	now := r.telemetry.currentTime()
+	r.telemetry.nodeZoneMu.Lock()
+	e, ok := r.telemetry.nodeZoneCache[name]
+	r.telemetry.nodeZoneMu.Unlock()
 	if ok && now.Sub(e.at) < nodeZoneTTL {
 		return e.zone, nil
 	}
@@ -301,8 +315,11 @@ func (r *ValkeyClusterReconciler) nodeZone(ctx context.Context, name string) (st
 	}
 	zone := node.Labels[corev1.LabelTopologyZone]
 
-	nodeZoneMu.Lock()
-	nodeZoneCache[name] = zoneEntry{zone: zone, at: now}
-	nodeZoneMu.Unlock()
+	r.telemetry.nodeZoneMu.Lock()
+	if r.telemetry.nodeZoneCache == nil {
+		r.telemetry.nodeZoneCache = map[string]zoneEntry{}
+	}
+	r.telemetry.nodeZoneCache[name] = zoneEntry{zone: zone, at: now}
+	r.telemetry.nodeZoneMu.Unlock()
 	return zone, nil
 }
