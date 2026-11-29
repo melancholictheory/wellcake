@@ -16,7 +16,11 @@ import (
 	"testing"
 	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
 	cachev1beta1 "github.com/melancholictheory/wellcake/api/v1beta1"
+	"github.com/melancholictheory/wellcake/internal/valkey"
 )
 
 // respMock is a minimal in-process RESP server for unit-testing the operator's
@@ -134,6 +138,8 @@ func (m *respMock) handle(conn net.Conn) {
 			info := m.infoReplication
 			m.mu.Unlock()
 			writeBulk(conn, info)
+		case "DBSIZE":
+			_, _ = io.WriteString(conn, ":42\r\n")
 		case "CLUSTER":
 			writeBulk(conn, m.clusterNodes)
 		case "SENTINEL":
@@ -210,18 +216,22 @@ func writeBulk(conn net.Conn, s string) {
 
 // --- tests ---
 
+func dialMock(host string, port int32) *valkey.Client {
+	return valkey.Dial(context.Background(), host, port, valkey.DialOptions{Timeout: 2 * time.Second})
+}
+
 func TestReplClientInfoParsing(t *testing.T) {
 	m := newRespMock(t)
 	m.infoReplication = "# Replication\r\nrole:slave\r\nmaster_host:web-0.web-headless.ns.svc\r\nmaster_port:6379\r\nmaster_link_status:up\r\nslave_repl_offset:12345\r\n"
 	host, port := m.hostPort(t)
 
-	c := dialReplClient(context.Background(), host, port, "", false, nil, 2*time.Second)
+	c := dialMock(host, port)
 	if c == nil {
-		t.Fatal("dialReplClient returned nil (ping failed against mock)")
+		t.Fatal("valkey.Dial returned nil (ping failed against mock)")
 	}
-	defer c.close()
+	defer c.Close()
 
-	info, err := c.info(context.Background())
+	info, err := c.Info(context.Background())
 	if err != nil {
 		t.Fatalf("info: %v", err)
 	}
@@ -238,11 +248,11 @@ func TestDialReplClientSkipsMaintNotifications(t *testing.T) {
 	m.resp3 = true
 	host, port := m.hostPort(t)
 
-	c := dialReplClient(context.Background(), host, port, "", false, nil, 2*time.Second)
+	c := dialMock(host, port)
 	if c == nil {
-		t.Fatal("dialReplClient returned nil (ping failed against mock)")
+		t.Fatal("valkey.Dial returned nil (ping failed against mock)")
 	}
-	defer c.close()
+	defer c.Close()
 
 	if m.recorded("HELLO 3") == nil {
 		t.Fatalf("HELLO 3 not issued, the test no longer covers RESP3; recorded: %v", m.commandHeads())
@@ -255,20 +265,20 @@ func TestDialReplClientSkipsMaintNotifications(t *testing.T) {
 func TestReplClientReplicaOf(t *testing.T) {
 	m := newRespMock(t)
 	host, port := m.hostPort(t)
-	c := dialReplClient(context.Background(), host, port, "", false, nil, 2*time.Second)
+	c := dialMock(host, port)
 	if c == nil {
 		t.Fatal("dial nil")
 	}
-	defer c.close()
+	defer c.Close()
 
-	if err := c.replicaOf(context.Background(), "primary.host", 6380); err != nil {
+	if err := c.ReplicaOf(context.Background(), "primary.host", 6380); err != nil {
 		t.Fatalf("replicaOf: %v", err)
 	}
 	if got := m.recorded("REPLICAOF"); len(got) != 3 || got[1] != "primary.host" || got[2] != "6380" {
 		t.Errorf("REPLICAOF args = %v, want [REPLICAOF primary.host 6380]", got)
 	}
 
-	if err := c.replicaOfNoOne(context.Background()); err != nil {
+	if err := c.ReplicaOfNoOne(context.Background()); err != nil {
 		t.Fatalf("replicaOfNoOne: %v", err)
 	}
 	if got := m.recorded("REPLICAOF NO ONE"); got == nil {
@@ -300,14 +310,14 @@ func TestApplyACLUserCommand(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			m := newRespMock(t)
 			host, port := m.hostPort(t)
-			c := dialReplClient(context.Background(), host, port, "", false, nil, 2*time.Second)
+			c := dialMock(host, port)
 			if c == nil {
 				t.Fatal("dial nil")
 			}
-			defer c.close()
+			defer c.Close()
 
-			if err := applyACLUser(context.Background(), c, tc.user, tc.password); err != nil {
-				t.Fatalf("applyACLUser: %v", err)
+			if err := c.ACLSetUser(context.Background(), tc.user.Name, tc.user.Rules, tc.password); err != nil {
+				t.Fatalf("ACLSetUser: %v", err)
 			}
 			got := m.recorded("ACL SETUSER")
 			if got == nil {
@@ -326,17 +336,83 @@ func TestReplClientClusterNodes(t *testing.T) {
 	m := newRespMock(t)
 	m.clusterNodes = "id1 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-5460\n"
 	host, port := m.hostPort(t)
-	c := dialReplClient(context.Background(), host, port, "", false, nil, 2*time.Second)
+	c := dialMock(host, port)
 	if c == nil {
 		t.Fatal("dial nil")
 	}
-	defer c.close()
+	defer c.Close()
 
-	raw, err := c.clusterNodes(context.Background())
+	raw, err := c.ClusterNodes(context.Background())
 	if err != nil {
 		t.Fatalf("clusterNodes: %v", err)
 	}
 	if !strings.Contains(raw, "myself,master") {
 		t.Errorf("clusterNodes raw = %q", raw)
+	}
+}
+
+// TestSurveyAndFailoverWithMockDialer exercises surveyReplication and
+// reconcileFailover end-to-end against in-process RESP mocks via ValkeyDialer:
+// when pod-0 is unreachable past the failover debounce, pod-2 (highest offset)
+// is promoted and pod-1 is retargeted to it.
+func TestSurveyAndFailoverWithMockDialer(t *testing.T) {
+	scheme := newTestScheme(t)
+	past := metav1.NewTime(time.Now().Add(-failoverDownAfter - time.Second))
+	vc := &cachev1beta1.ValkeyCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "rf", Namespace: "ns"},
+		Spec: cachev1beta1.ValkeyClusterSpec{
+			Topology: cachev1beta1.TopologyReplication,
+			Replicas: 3,
+		},
+		Status: cachev1beta1.ValkeyClusterStatus{
+			Primary:          "rf-0",
+			PrimaryDownSince: &past,
+		},
+	}
+
+	r1 := newRespMock(t)
+	r1.setInfo("role:slave\r\nmaster_host:rf-0.rf-headless.ns.svc.cluster.local\r\nmaster_port:6379\r\nmaster_link_status:down\r\nslave_repl_offset:100\r\n")
+	r2 := newRespMock(t)
+	r2.setInfo("role:slave\r\nmaster_host:rf-0.rf-headless.ns.svc.cluster.local\r\nmaster_port:6379\r\nmaster_link_status:down\r\nslave_repl_offset:500\r\n")
+
+	byHost := map[string]*respMock{
+		"rf-1.rf-headless.ns.svc.cluster.local": r1,
+		"rf-2.rf-headless.ns.svc.cluster.local": r2,
+	}
+
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(vc).
+		WithStatusSubresource(&cachev1beta1.ValkeyCluster{}).Build()
+	r := &ValkeyClusterReconciler{
+		Client: c,
+		Scheme: scheme,
+		ValkeyDialer: func(ctx context.Context, host string, _ int32, opts valkey.DialOptions) *valkey.Client {
+			m, ok := byHost[host]
+			if !ok {
+				return nil
+			}
+			h, p := m.hostPort(t)
+			return valkey.Dial(ctx, h, p, opts)
+		},
+	}
+
+	ctx := context.Background()
+	dialer := r.newClusterDialer(ctx, vc, "")
+	survey := r.surveyReplication(ctx, vc, dialer)
+	if survey[0].reachable || !survey[1].reachable || !survey[2].reachable {
+		t.Fatalf("unexpected reachability: %+v", survey)
+	}
+	if survey[2].offset != 500 || survey[2].keys != 42 {
+		t.Fatalf("unexpected survey[2]: %+v", survey[2])
+	}
+
+	newPrimary := r.reconcileFailover(ctx, vc, dialer, survey)
+	if newPrimary != "rf-2" {
+		t.Fatalf("newPrimary = %q, want rf-2", newPrimary)
+	}
+	if got := r2.recorded("REPLICAOF NO ONE"); got == nil {
+		t.Errorf("rf-2 did not receive REPLICAOF NO ONE; commands=%v", r2.commands)
+	}
+	if got := r1.recorded("REPLICAOF rf-2.rf-headless.ns.svc.cluster.local 6379"); got == nil {
+		t.Errorf("rf-1 was not retargeted to rf-2; commands=%v", r1.commands)
 	}
 }

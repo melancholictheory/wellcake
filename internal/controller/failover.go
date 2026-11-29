@@ -6,16 +6,11 @@ package controller
 
 import (
 	"context"
-	"crypto/tls"
 	"fmt"
-	"net"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
-	"github.com/redis/go-redis/v9"
-	"github.com/redis/go-redis/v9/maintnotifications"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -28,222 +23,6 @@ import (
 // down-after-milliseconds) that prevents failing over a primary that is merely
 // briefly busy (slow BGSAVE, GC pause). Found by chaos C-5 (premature failover).
 const failoverDownAfter = 20 * time.Second
-
-// replClient is a thin wrapper around go-redis with operator-friendly timeouts.
-type replClient struct {
-	rdb  *redis.Client
-	host string
-	port int32
-}
-
-// dialReplClient opens a connection to a single Valkey pod. Returns nil if it
-// can't be reached within `timeout`.
-func dialReplClient(ctx context.Context, host string, port int32, password string, useTLS bool, clientCert *tls.Certificate, timeout time.Duration) *replClient {
-	opts := &redis.Options{
-		Addr:         net.JoinHostPort(host, strconv.Itoa(int(port))),
-		Password:     password,
-		DialTimeout:  timeout,
-		ReadTimeout:  timeout,
-		WriteTimeout: timeout,
-		// Valkey has no CLIENT MAINT_NOTIFICATIONS (a Redis Cloud/Enterprise
-		// feature). go-redis tries it on every RESP3 connection by default, which
-		// adds an "unknown subcommand" to errorstat_ERR on each dial.
-		MaintNotificationsConfig: &maintnotifications.Config{Mode: maintnotifications.ModeDisabled},
-	}
-	if useTLS {
-		// We trust the cert-manager-issued certificate chain via the cluster's CA;
-		// but for an operator dialing pod IPs short-lived InsecureSkipVerify is OK —
-		// pod identity is already enforced by ServiceAccount RBAC and NetworkPolicy.
-		opts.TLSConfig = &tls.Config{InsecureSkipVerify: true} // #nosec G402 — see comment above
-		// Under mutual TLS (tls-auth-clients yes) the server rejects a handshake
-		// with no client cert, so present the cluster cert when one is supplied.
-		if clientCert != nil {
-			opts.TLSConfig.Certificates = []tls.Certificate{*clientCert}
-		}
-	}
-	rdb := redis.NewClient(opts)
-	pingCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	if err := rdb.Ping(pingCtx).Err(); err != nil {
-		_ = rdb.Close()
-		return nil
-	}
-	return &replClient{rdb: rdb, host: host, port: port}
-}
-
-func (c *replClient) close() {
-	if c != nil && c.rdb != nil {
-		_ = c.rdb.Close()
-	}
-}
-
-// info parses `INFO replication` into a map.
-func (c *replClient) info(ctx context.Context) (map[string]string, error) {
-	return c.infoSection(ctx, "replication")
-}
-
-// infoSection parses an arbitrary `INFO <section>` into a flat key/value map.
-// Callers that need fields from several sections (telemetry) pass "everything"
-// rather than guessing section names, which have moved between releases.
-func (c *replClient) infoSection(ctx context.Context, section string) (map[string]string, error) {
-	res, err := c.rdb.Info(ctx, section).Result()
-	if err != nil {
-		return nil, err
-	}
-	out := map[string]string{}
-	for line := range strings.SplitSeq(res, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		if i := strings.Index(line, ":"); i > 0 {
-			out[line[:i]] = strings.TrimSpace(line[i+1:])
-		}
-	}
-	return out, nil
-}
-
-// dbsize returns the number of keys (DBSIZE). It is the operator's "has data"
-// signal: a freshly-restarted, empty primary reports 0 while a replica that
-// still holds the dataset reports the live key count. reconcileFailover uses it
-// to avoid adopting an empty self-master over data-holding replicas.
-func (c *replClient) dbsize(ctx context.Context) (int64, error) {
-	return c.rdb.DBSize(ctx).Result()
-}
-
-func (c *replClient) replicaOfNoOne(ctx context.Context) error {
-	return c.rdb.Do(ctx, "REPLICAOF", "NO", "ONE").Err()
-}
-
-// configSet applies a live `CONFIG SET <param> <value>` — used by the
-// no-restart password rotation to update requirepass/masterauth in place.
-func (c *replClient) configSet(ctx context.Context, param, value string) error {
-	return c.rdb.Do(ctx, "CONFIG", "SET", param, value).Err()
-}
-
-// aclSetDefaultPassword rotates the `default` ACL user's password in place.
-//
-// In our config the auth password lives on the default ACL user, and a live
-// `CONFIG SET requirepass` does NOT update it (the two are decoupled once the
-// default user is declared in the config). `ACL SETUSER default resetpass
-// >pw` replaces the password while leaving the user's rules (keys, channels,
-// commands, on/off) untouched. Existing authenticated connections stay valid.
-func (c *replClient) aclSetDefaultPassword(ctx context.Context, password string) error {
-	return c.rdb.Do(ctx, "ACL", "SETUSER", "default", "resetpass", ">"+password).Err()
-}
-
-// aclAddDefaultPassword adds a password to the `default` ACL user WITHOUT
-// removing the existing one(s): `ACL SETUSER default >pw` is additive. During
-// rotation this lets a primary accept both the old and new password at once, so
-// replicas can switch their masterauth to the new value without ever losing the
-// replication link.
-func (c *replClient) aclAddDefaultPassword(ctx context.Context, password string) error {
-	return c.rdb.Do(ctx, "ACL", "SETUSER", "default", ">"+password).Err()
-}
-
-// aclSetManagedUser re-keys an operator-managed non-default user (the replication
-// or Sentinel identity) during rotation, fully re-specifying its rules so the
-// call is correct even if the user was not yet present live (e.g. an upgrade that
-// added it). additive=true keeps the old password (ACL accepts old+new during the
-// transition); additive=false resets to only the new one at cutover.
-func (c *replClient) aclSetManagedUser(ctx context.Context, name, rules, password string, additive bool) error {
-	args := []any{"ACL", "SETUSER", name, "on"}
-	if !additive {
-		args = append(args, "resetpass")
-	}
-	args = append(args, ">"+password)
-	for tok := range strings.FieldsSeq(rules) {
-		args = append(args, tok)
-	}
-	return c.rdb.Do(ctx, args...).Err()
-}
-
-// aclSave persists the in-memory ACL to the configured aclfile (users.acl on
-// the data PVC). Without it the live `ACL SETUSER` is lost on the next pod
-// restart, which reloads the old password from the on-disk aclfile.
-func (c *replClient) aclSave(ctx context.Context) error {
-	return c.rdb.Do(ctx, "ACL", "SAVE").Err()
-}
-
-func (c *replClient) replicaOf(ctx context.Context, host string, port int32) error {
-	return c.rdb.Do(ctx, "REPLICAOF", host, strconv.Itoa(int(port))).Err()
-}
-
-// clientPauseWrite holds the clients' write commands (CLIENT PAUSE ... WRITE)
-// for at most timeout. Reads go on, and the server lifts the pause by itself
-// when timeout ends.
-func (c *replClient) clientPauseWrite(ctx context.Context, timeout time.Duration) error {
-	return c.rdb.Do(ctx, "CLIENT", "PAUSE", strconv.FormatInt(timeout.Milliseconds(), 10), "WRITE").Err()
-}
-
-func (c *replClient) clientUnpause(ctx context.Context) error {
-	return c.rdb.Do(ctx, "CLIENT", "UNPAUSE").Err()
-}
-
-// clusterNodes returns the raw text output of CLUSTER NODES, suitable for the
-// parser in cluster.go. We use a raw string command (not the typed redis API)
-// because go-redis doesn't yet model the Valkey-specific output cleanly.
-func (c *replClient) clusterNodes(ctx context.Context) (string, error) {
-	res, err := c.rdb.Do(ctx, "CLUSTER", "NODES").Text()
-	if err != nil {
-		return "", err
-	}
-	return res, nil
-}
-
-// clusterFailover issues CLUSTER FAILOVER on THIS node (must be a replica): it
-// coordinates a graceful, no-data-loss handover of its master's slots to itself
-// (the master pauses writes, the replica catches up to the master's offset, then
-// takes over). Used by the proactive Cluster rollout to promote a fresh replica
-// before the old master pod is restarted.
-func (c *replClient) clusterFailover(ctx context.Context) error {
-	return c.rdb.Do(ctx, "CLUSTER", "FAILOVER").Err()
-}
-
-// clusterFailoverTakeover issues CLUSTER FAILOVER TAKEOVER on THIS node (must be
-// a replica). Unlike the graceful CLUSTER FAILOVER, TAKEOVER does NOT coordinate
-// with the (dead) primary and does NOT need a master quorum to authorize the
-// promotion: the replica unilaterally bumps its configEpoch above every peer and
-// claims its primary's slots. It is the ONLY recovery for a Cluster that has lost
-// the majority of its primaries — gossip cannot vote a failover without a quorum.
-// It is unsafe to run while the old primary is alive (two owners for the same
-// slots → split-brain), so the caller MUST fence the primary first (confirm it is
-// gone via the k8s API and delete its pod). See maybeRecoverClusterQuorum.
-func (c *replClient) clusterFailoverTakeover(ctx context.Context) error {
-	return c.rdb.Do(ctx, "CLUSTER", "FAILOVER", "TAKEOVER").Err()
-}
-
-// clusterInfoMap parses `CLUSTER INFO` into a flat key/value map. The operator
-// reads cluster_state ("ok" | "fail") and cluster_slots_assigned from it to tell
-// whether the cluster is currently serving all slots.
-func (c *replClient) clusterInfoMap(ctx context.Context) (map[string]string, error) {
-	res, err := c.rdb.Do(ctx, "CLUSTER", "INFO").Text()
-	if err != nil {
-		return nil, err
-	}
-	out := map[string]string{}
-	for line := range strings.SplitSeq(res, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		if i := strings.Index(line, ":"); i > 0 {
-			out[line[:i]] = strings.TrimSpace(line[i+1:])
-		}
-	}
-	return out, nil
-}
-
-// sentinelFailover asks THIS Sentinel to fail the monitored master over to a
-// replica (SENTINEL FAILOVER <name>). The Sentinel quorum picks the best replica
-// (priority/offset), promotes it, and reconfigures the rest. Used by the
-// proactive Sentinel rollout to hand the master over before its pod is
-// restarted — the operator must NOT promote directly in Sentinel topology or it
-// would race the Sentinels' own election. Re-issuing while a failover is already
-// in progress returns an error ("-INPROG ..."), which the caller can ignore.
-func (c *replClient) sentinelFailover(ctx context.Context, masterName string) error {
-	return c.rdb.Do(ctx, "SENTINEL", "FAILOVER", masterName).Err()
-}
 
 // podRole is the operator's view of a single pod's replication state.
 type podRole struct {
@@ -260,11 +39,7 @@ type podRole struct {
 
 // surveyReplication dials every pod and collects its replication info.
 // Pods that don't answer within timeout end up with reachable=false.
-func (r *ValkeyClusterReconciler) surveyReplication(ctx context.Context, vc *cachev1beta1.ValkeyCluster, password string) []podRole {
-	port := valkeyPort
-	if tlsEnabled(vc) {
-		port = valkeyTLSPort
-	}
+func (r *ValkeyClusterReconciler) surveyReplication(ctx context.Context, vc *cachev1beta1.ValkeyCluster, dialer *clusterDialer) []podRole {
 	headless := headlessServiceName(vc)
 	sts := statefulSetName(vc)
 	out := make([]podRole, vc.Spec.Replicas)
@@ -272,13 +47,13 @@ func (r *ValkeyClusterReconciler) surveyReplication(ctx context.Context, vc *cac
 	for i := int32(0); i < vc.Spec.Replicas; i++ {
 		host := fmt.Sprintf("%s-%d.%s.%s.svc.cluster.local", sts, i, headless, vc.Namespace)
 		role := podRole{ordinal: i, host: host}
-		c := dialReplClient(ctx, host, port, password, tlsEnabled(vc), loadMTLSClientCert(ctx, r, vc), 2*time.Second)
+		c := dialer.dialData(ctx, host, 2*time.Second)
 		if c == nil {
 			out[i] = role
 			continue
 		}
 		role.reachable = true
-		if info, err := c.info(ctx); err == nil {
+		if info, err := c.Info(ctx); err == nil {
 			role.role = info["role"]
 			role.masterHost = info["master_host"]
 			role.masterLink = info["master_link_status"]
@@ -296,10 +71,10 @@ func (r *ValkeyClusterReconciler) surveyReplication(ctx context.Context, vc *cac
 				}
 			}
 		}
-		if n, err := c.dbsize(ctx); err == nil {
+		if n, err := c.DBSize(ctx); err == nil {
 			role.keys = n
 		}
-		c.close()
+		c.Close()
 		out[i] = role
 	}
 	return out
@@ -308,7 +83,7 @@ func (r *ValkeyClusterReconciler) surveyReplication(ctx context.Context, vc *cac
 // reconcileFailover inspects the survey and, if the expected primary is gone,
 // promotes the most up-to-date reachable replica and re-points the others.
 // Returns the pod that should be considered primary after this call (best-effort).
-func (r *ValkeyClusterReconciler) reconcileFailover(ctx context.Context, vc *cachev1beta1.ValkeyCluster, password string, survey []podRole) string {
+func (r *ValkeyClusterReconciler) reconcileFailover(ctx context.Context, vc *cachev1beta1.ValkeyCluster, dialer *clusterDialer, survey []podRole) string {
 	log := logf.FromContext(ctx)
 
 	reachable := 0
@@ -340,10 +115,7 @@ func (r *ValkeyClusterReconciler) reconcileFailover(ctx context.Context, vc *cac
 		return ""
 	}
 
-	port := valkeyPort
-	if tlsEnabled(vc) {
-		port = valkeyTLSPort
-	}
+	port := valkeyClientPort(vc)
 
 	// Happy path: at least one master is reachable. Pick the authoritative one
 	// (most data — see pickAuthoritativeMaster) and force every other reachable
@@ -364,7 +136,7 @@ func (r *ValkeyClusterReconciler) reconcileFailover(ctx context.Context, vc *cac
 			log.Info("empty-master guard: promoting data-holding replica over empty master",
 				"name", vc.Name, "emptyMaster", podName(vc, chosen.ordinal),
 				"promote", podName(vc, bestReplica.ordinal), "keys", bestReplica.keys)
-			return r.promoteReplica(ctx, vc, password, survey, bestReplica, port, log)
+			return r.promoteReplica(ctx, vc, dialer, survey, bestReplica, port, log)
 		}
 
 		want := podName(vc, chosen.ordinal)
@@ -372,7 +144,7 @@ func (r *ValkeyClusterReconciler) reconcileFailover(ctx context.Context, vc *cac
 		if vc.Status.Primary != "" && vc.Status.Primary != want {
 			failoverTotal.WithLabelValues(vc.Namespace, vc.Name, "adoption").Inc()
 		}
-		r.enforceReplication(ctx, vc, password, survey, &chosen, port, log)
+		r.enforceReplication(ctx, vc, dialer, survey, &chosen, port, log)
 		return want
 	}
 
@@ -389,7 +161,7 @@ func (r *ValkeyClusterReconciler) reconcileFailover(ctx context.Context, vc *cac
 		return vc.Status.Primary
 	}
 	r.clearPrimaryDown(ctx, vc)
-	return r.promoteReplica(ctx, vc, password, survey, bestReplica, port, log)
+	return r.promoteReplica(ctx, vc, dialer, survey, bestReplica, port, log)
 }
 
 // downElapsed is the pure debounce predicate (extracted for testing): has the
@@ -460,26 +232,26 @@ func betterMaster(vc *cachev1beta1.ValkeyCluster, a, b podRole) bool {
 // promoteReplica makes `target` a standalone primary (REPLICAOF NO ONE) and
 // re-points the rest of the cluster at it. Returns the new primary's pod name,
 // or the existing Status.Primary if promotion couldn't be issued.
-func (r *ValkeyClusterReconciler) promoteReplica(ctx context.Context, vc *cachev1beta1.ValkeyCluster, password string, survey []podRole, target *podRole, port int32, log logr.Logger) string {
+func (r *ValkeyClusterReconciler) promoteReplica(ctx context.Context, vc *cachev1beta1.ValkeyCluster, dialer *clusterDialer, survey []podRole, target *podRole, port int32, log logr.Logger) string {
 	log.Info("promoting replica", "name", vc.Name, "pod", podName(vc, target.ordinal), "offset", target.offset, "keys", target.keys)
-	c := dialReplClient(ctx, target.host, port, password, tlsEnabled(vc), loadMTLSClientCert(ctx, r, vc), 2*time.Second)
+	c := dialer.dialData(ctx, target.host, 2*time.Second)
 	if c == nil {
 		return vc.Status.Primary
 	}
-	defer c.close()
-	if err := c.replicaOfNoOne(ctx); err != nil {
+	defer c.Close()
+	if err := c.ReplicaOfNoOne(ctx); err != nil {
 		log.Error(err, "REPLICAOF NO ONE failed", "pod", podName(vc, target.ordinal))
 		return vc.Status.Primary
 	}
 	failoverTotal.WithLabelValues(vc.Namespace, vc.Name, "promotion").Inc()
-	r.enforceReplication(ctx, vc, password, survey, target, port, log)
+	r.enforceReplication(ctx, vc, dialer, survey, target, port, log)
 	return podName(vc, target.ordinal)
 }
 
 // enforceReplication makes every reachable non-primary pod replicate from the
 // chosen primary. This handles both fresh failovers and the split-brain window
 // after a pod-0 restart (where the new empty pod-0 becomes master of itself).
-func (r *ValkeyClusterReconciler) enforceReplication(ctx context.Context, vc *cachev1beta1.ValkeyCluster, password string, survey []podRole, primary *podRole, port int32, log logr.Logger) {
+func (r *ValkeyClusterReconciler) enforceReplication(ctx context.Context, vc *cachev1beta1.ValkeyCluster, dialer *clusterDialer, survey []podRole, primary *podRole, port int32, log logr.Logger) {
 	for i := range survey {
 		s := survey[i]
 		if !s.reachable || s.ordinal == primary.ordinal {
@@ -489,14 +261,14 @@ func (r *ValkeyClusterReconciler) enforceReplication(ctx context.Context, vc *ca
 		if s.role == roleSlave && s.masterHost == primary.host && s.masterLink == "up" {
 			continue
 		}
-		c := dialReplClient(ctx, s.host, port, password, tlsEnabled(vc), loadMTLSClientCert(ctx, r, vc), 2*time.Second)
+		c := dialer.dialData(ctx, s.host, 2*time.Second)
 		if c == nil {
 			continue
 		}
-		if err := c.replicaOf(ctx, primary.host, port); err != nil {
+		if err := c.ReplicaOf(ctx, primary.host, port); err != nil {
 			log.Error(err, "REPLICAOF retarget failed", "pod", podName(vc, s.ordinal))
 		}
-		c.close()
+		c.Close()
 	}
 }
 
@@ -539,7 +311,7 @@ func pickFailoverTarget(vc *cachev1beta1.ValkeyCluster, survey []podRole, target
 // (valkey.wellcake.io/failover), even when the current primary is healthy. On a
 // successful promotion it records the request token in status so it runs
 // exactly once. Returns the new primary pod name, or "" if nothing was done.
-func (r *ValkeyClusterReconciler) manualFailover(ctx context.Context, vc *cachev1beta1.ValkeyCluster, password string, survey []podRole, token string) string {
+func (r *ValkeyClusterReconciler) manualFailover(ctx context.Context, vc *cachev1beta1.ValkeyCluster, dialer *clusterDialer, survey []podRole, token string) string {
 	log := logf.FromContext(ctx)
 
 	target, ok := pickFailoverTarget(vc, survey, vc.Annotations[failoverTargetAnnotation])
@@ -549,24 +321,21 @@ func (r *ValkeyClusterReconciler) manualFailover(ctx context.Context, vc *cachev
 		return ""
 	}
 
-	port := valkeyPort
-	if tlsEnabled(vc) {
-		port = valkeyTLSPort
-	}
+	port := valkeyClientPort(vc)
 
 	log.Info("manual failover: promoting replica", "name", vc.Name, "pod", podName(vc, target.ordinal))
-	c := dialReplClient(ctx, target.host, port, password, tlsEnabled(vc), loadMTLSClientCert(ctx, r, vc), 2*time.Second)
+	c := dialer.dialData(ctx, target.host, 2*time.Second)
 	if c == nil {
 		log.Info("manual failover: target unreachable; will retry", "pod", podName(vc, target.ordinal))
 		return ""
 	}
-	defer c.close()
-	if err := c.replicaOfNoOne(ctx); err != nil {
+	defer c.Close()
+	if err := c.ReplicaOfNoOne(ctx); err != nil {
 		log.Error(err, "manual failover: REPLICAOF NO ONE failed", "pod", podName(vc, target.ordinal))
 		return ""
 	}
 	failoverTotal.WithLabelValues(vc.Namespace, vc.Name, "manual").Inc()
-	r.enforceReplication(ctx, vc, password, survey, target, port, log)
+	r.enforceReplication(ctx, vc, dialer, survey, target, port, log)
 
 	// Record the handled token so we don't re-promote on the next reconcile.
 	patch := client.MergeFrom(vc.DeepCopy())

@@ -30,14 +30,13 @@ import (
 	cachev1beta1 "github.com/melancholictheory/wellcake/api/v1beta1"
 )
 
-// Request annotations honored by the operator. Keep in sync with
-// internal/controller/resources.go.
+// Request annotations honored by the operator.
 const (
-	restartAnnotation        = "valkey.wellcake.io/restart"
-	reshardAnnotation        = "valkey.wellcake.io/reshard"
-	failoverAnnotation       = "valkey.wellcake.io/failover"
-	failoverTargetAnnotation = "valkey.wellcake.io/failover-target"
-	hibernateAnnotation      = "valkey.wellcake.io/hibernate"
+	restartAnnotation        = cachev1beta1.AnnotationRestart
+	reshardAnnotation        = cachev1beta1.AnnotationReshard
+	failoverAnnotation       = cachev1beta1.AnnotationFailover
+	failoverTargetAnnotation = cachev1beta1.AnnotationFailoverTarget
+	hibernateAnnotation      = cachev1beta1.AnnotationHibernate
 )
 
 // nowToken returns a fresh request token. A new value makes the operator act

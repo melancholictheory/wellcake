@@ -138,7 +138,7 @@ func TestReplicationRolloutWaitsForPVCResize(t *testing.T) {
 		c := fake.NewClientBuilder().WithScheme(newTestScheme(t)).WithObjects(objs...).Build()
 		r := &ValkeyClusterReconciler{Client: c}
 
-		_, inProgress, err := r.driveReplicationRollout(context.Background(), vc, "", nil)
+		_, inProgress, err := r.driveReplicationRollout(context.Background(), vc, r.newClusterDialer(context.Background(), vc, ""), nil)
 		if err != nil {
 			t.Fatalf("%s: driveReplicationRollout: %v", tc.name, err)
 		}
@@ -207,7 +207,7 @@ func TestReplicationRolloutReadsPVCAfterResize(t *testing.T) {
 			if state := dataPVCResizeState(&patched, time.Now()); state != pvcResizeWaiting {
 				t.Fatalf("patched PVC resize state = %v, want waiting", state)
 			}
-			_, inProgress, err := r.driveReplicationRollout(ctx, vc, "", nil)
+			_, inProgress, err := r.driveReplicationRollout(ctx, vc, r.newClusterDialer(ctx, vc, ""), nil)
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -41,13 +41,14 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	cachev1beta1 "github.com/melancholictheory/wellcake/api/v1beta1"
+	"github.com/melancholictheory/wellcake/internal/valkey"
 )
 
 // finalizerName protects deletion until the operator has had a chance to drain
 // or otherwise cleanly tear down the underlying Valkey state. For Replication
 // today this is a no-op (the StatefulSet teardown is enough); for Cluster it
 // is a hook for future graceful resharding before the last shard goes away.
-const finalizerName = "valkey.wellcake.io/cleanup"
+const finalizerName = cachev1beta1.FinalizerCleanup
 
 // ValkeyClusterReconciler reconciles a ValkeyCluster object.
 type ValkeyClusterReconciler struct {
@@ -64,6 +65,11 @@ type ValkeyClusterReconciler struct {
 	// of 1 serialises the whole fleet and bottlenecks at 500+ CRs (design-review
 	// Q3/SC2). 0 falls back to 1.
 	MaxConcurrentReconciles int
+	// ValkeyDialer opens connections to Valkey and Sentinel pods. Nil defaults
+	// to valkey.Dial; tests inject a mock or RESP-server dialer here.
+	ValkeyDialer valkey.Dialer
+
+	telemetry telemetryState
 }
 
 // +kubebuilder:rbac:groups=cache.wellcake.io,resources=valkeyclusters,verbs=get;list;watch;create;update;patch;delete
@@ -96,7 +102,7 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// Finalizer lifecycle. On deletion we run cleanup hooks before letting
 	// Kubernetes garbage-collect the owned objects.
 	if !vc.DeletionTimestamp.IsZero() {
-		return r.handleDeletion(ctx, &vc)
+		return ctrl.Result{}, r.handleDeletion(ctx, &vc)
 	}
 	if !controllerutil.ContainsFinalizer(&vc, finalizerName) {
 		controllerutil.AddFinalizer(&vc, finalizerName)
@@ -119,11 +125,11 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, fmt.Errorf("clean legacy ConfigMap: %w", err)
 	}
 
-	// Hibernation: scale the StatefulSet to zero (keeping PVCs) and stop active
-	// management. A single short path for every topology — no bootstrap, survey
-	// or failover while asleep.
+	// Hibernation: scale managed StatefulSets to zero (keeping PVCs) and stop
+	// active management. A single short path for every topology — no bootstrap,
+	// survey or failover while asleep.
 	if hibernated(&vc) {
-		return r.reconcileHibernated(ctx, &vc)
+		return ctrl.Result{}, r.reconcileHibernated(ctx, &vc)
 	}
 
 	// In-place password rotation (valkey.wellcake.io/rotate-password): drive a live
@@ -147,13 +153,10 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{RequeueAfter: after}, nil
 	}
 
-	// Best-effort data-plane telemetry, for every topology and never fatal to a
-	// reconcile: TLS cert expiry + thread utilization from Valkey 9.1+ INFO (the
-	// collector returns immediately on older images), plus the zone co-location
-	// check, which reads node labels and so needs no particular Valkey version.
-	if pw, err := r.ensurePasswordSecret(ctx, &vc); err == nil {
-		r.collectValkeyTelemetry(ctx, &vc, pw)
-	}
+	// Best-effort zone co-location check (reads node labels, no Valkey dial).
+	// Valkey 9.1+ INFO telemetry runs inside each topology path once the
+	// per-reconcile password & dialer have been resolved, avoiding a duplicate
+	// uncached Secret GET on every reconcile.
 	r.checkZoneColocation(ctx, &vc)
 
 	switch vc.Spec.Topology {
@@ -176,6 +179,8 @@ func (r *ValkeyClusterReconciler) reconcileReplication(ctx context.Context, vc *
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("password secret: %w", err)
 	}
+	dialer := r.newClusterDialer(ctx, vc, password)
+	r.collectValkeyTelemetry(ctx, vc, dialer)
 
 	if err := r.ensureHeadlessService(ctx, vc); err != nil {
 		return ctrl.Result{}, fmt.Errorf("headless service: %w", err)
@@ -218,7 +223,7 @@ func (r *ValkeyClusterReconciler) reconcileReplication(ctx context.Context, vc *
 	}
 
 	if err := r.ensureBackupCronJob(ctx, vc); err != nil {
-		log.Error(err, "backup cronjob")
+		return ctrl.Result{}, fmt.Errorf("backup cronjob: %w", err)
 	}
 
 	// Operator-driven failover for Replication: survey live pods and, if the
@@ -231,7 +236,7 @@ func (r *ValkeyClusterReconciler) reconcileReplication(ctx context.Context, vc *
 	primary := ""
 	requeueAfter := time.Duration(0)
 	if vc.Spec.Topology == cachev1beta1.TopologyReplication && sts.Status.ReadyReplicas > 0 && vc.Spec.ReplicateFrom == nil {
-		survey := r.surveyReplication(ctx, vc, password)
+		survey := r.surveyReplication(ctx, vc, dialer)
 		// Proactive rolling restart (ADR 0004): when opted in and a config rollout
 		// is pending (some pod is on a stale config-hash), the operator owns the
 		// rollout — roll replicas, then promote a fresh replica before deleting the
@@ -239,23 +244,22 @@ func (r *ValkeyClusterReconciler) reconcileReplication(ctx context.Context, vc *
 		// two don't fight over the primary, and requeue quickly to drive the next
 		// step. With no rollout pending this is a no-op and reactive failover runs.
 		if proactiveRolloutEnabled(vc) {
-			rp, inProgress, rerr := r.driveReplicationRollout(ctx, vc, password, survey)
+			rp, inProgress, rerr := r.driveReplicationRollout(ctx, vc, dialer, survey)
 			if rerr != nil {
 				return ctrl.Result{}, rerr
 			}
 			if inProgress {
-				res, err := r.updateStatus(ctx, vc, sts, rp)
-				if err == nil {
-					res.RequeueAfter = 5 * time.Second
+				if err := r.updateStatus(ctx, vc, sts, rp); err != nil {
+					return ctrl.Result{}, err
 				}
-				return res, err
+				return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 			}
 		}
-		primary = r.reconcileFailover(ctx, vc, password, survey)
+		primary = r.reconcileFailover(ctx, vc, dialer, survey)
 		// Manual failover request (valkey.wellcake.io/failover): promote a chosen
 		// replica once per distinct token, even if the current primary is healthy.
 		if tok := vc.Annotations[failoverAnnotation]; tok != "" && tok != vc.Status.LastFailoverToken {
-			if np := r.manualFailover(ctx, vc, password, survey, tok); np != "" {
+			if np := r.manualFailover(ctx, vc, dialer, survey, tok); np != "" {
 				primary = np
 			}
 		}
@@ -271,11 +275,10 @@ func (r *ValkeyClusterReconciler) reconcileReplication(ctx context.Context, vc *
 		log.Error(err, "role labels")
 	}
 
-	res, err := r.updateStatus(ctx, vc, sts, primary)
-	if err == nil && requeueAfter > 0 {
-		res.RequeueAfter = requeueAfter
+	if err := r.updateStatus(ctx, vc, sts, primary); err != nil {
+		return ctrl.Result{}, err
 	}
-	return res, err
+	return ctrl.Result{RequeueAfter: requeueAfter}, nil
 }
 
 func (r *ValkeyClusterReconciler) ensurePDB(ctx context.Context, vc *cachev1beta1.ValkeyCluster) error {
@@ -743,119 +746,43 @@ func (r *ValkeyClusterReconciler) ensureMetricsServiceMonitor(ctx context.Contex
 	return r.Update(ctx, &existing)
 }
 
-// updateStatus is used by the Replication reconciler. The `observedPrimary`
-// argument is the pod that the operator believes is currently primary after
-// surveyReplication / reconcileFailover; an empty string means we have no
-// signal yet (no Ready pods or non-Replication topology) — fall back to pod-0
-// as a hint for users so kubectl get shows something meaningful.
-func (r *ValkeyClusterReconciler) updateStatus(ctx context.Context, vc *cachev1beta1.ValkeyCluster, sts *appsv1.StatefulSet, observedPrimary string) (ctrl.Result, error) { //nolint:unparam // Result is always zero; kept for the reconcile-helper return shape
-	phase := cachev1beta1.PhaseCreating
-	if sts.Status.ReadyReplicas == *sts.Spec.Replicas && sts.Status.ReadyReplicas > 0 {
-		phase = cachev1beta1.PhaseReady
-	} else if sts.Status.ReadyReplicas > 0 {
-		phase = cachev1beta1.PhaseUpdating
-	}
-
-	primary := observedPrimary
-	if primary == "" && sts.Status.ReadyReplicas > 0 {
-		primary = fmt.Sprintf("%s-0", sts.Name)
-	}
-
-	patch := client.MergeFrom(vc.DeepCopy())
-	vc.Status.Phase = phase
-	vc.Status.ReadyReplicas = sts.Status.ReadyReplicas
-	vc.Status.Primary = primary
-	vc.Status.InternalEndpoint = internalEndpoint(vc)
-	vc.Status.ObservedGeneration = vc.Generation
-	msg := fmt.Sprintf("%d/%d ready, primary=%s", sts.Status.ReadyReplicas, *sts.Spec.Replicas, primary)
-	setCondition(&vc.Status.Conditions, metav1.Condition{
-		Type:               cachev1beta1.ConditionAvailable,
-		Status:             condStatus(phase == cachev1beta1.PhaseReady),
-		Reason:             string(phase),
-		Message:            msg,
-		ObservedGeneration: vc.Generation,
-		LastTransitionTime: metav1.Now(),
-	})
-	setReadyCondition(&vc.Status, phase == cachev1beta1.PhaseReady, string(phase), msg)
-	if err := r.Status().Patch(ctx, vc, patch); err != nil {
-		return ctrl.Result{}, err
-	}
-	return ctrl.Result{}, nil
-}
-
-// setReadyCondition mirrors the kstatus-style Ready condition off whatever
-// drives Available, so generic tooling (Crossplane auto-ready, kubectl wait,
-// kstatus) sees a real readiness signal that flips only on actual transitions.
-func setReadyCondition(st *cachev1beta1.ValkeyClusterStatus, ready bool, reason, msg string) {
-	setCondition(&st.Conditions, metav1.Condition{
-		Type:               cachev1beta1.ConditionReady,
-		Status:             condStatus(ready),
-		Reason:             reason,
-		Message:            msg,
-		ObservedGeneration: st.ObservedGeneration,
-		LastTransitionTime: metav1.Now(),
-	})
-}
-
-// setPhase marks the cluster Failed with the given reason/message. (It only
-// ever sets PhaseFailed — the happy-path phases are set by updateStatus.) The
-// (ctrl.Result, error) shape lets callers `return r.setPhase(...)` directly.
-//
-//nolint:unparam // Result is intentionally zero — kept for the reconcile-helper return shape.
-func (r *ValkeyClusterReconciler) setPhase(ctx context.Context, vc *cachev1beta1.ValkeyCluster, reason, msg string) (ctrl.Result, error) {
-	patch := client.MergeFrom(vc.DeepCopy())
-	vc.Status.Phase = cachev1beta1.PhaseFailed
-	vc.Status.ObservedGeneration = vc.Generation
-	setCondition(&vc.Status.Conditions, metav1.Condition{
-		Type:               cachev1beta1.ConditionAvailable,
-		Status:             metav1.ConditionFalse,
-		Reason:             reason,
-		Message:            msg,
-		LastTransitionTime: metav1.Now(),
-	})
-	setReadyCondition(&vc.Status, false, reason, msg)
-	return ctrl.Result{}, r.Status().Patch(ctx, vc, patch)
-}
-
-// reconcileHibernated scales the StatefulSet to zero (PVCs are retained by the
-// StatefulSet controller) and reports a Hibernated phase. Waking up is just
-// removing/flipping the annotation: the normal reconcile path then rebuilds the
-// StatefulSet at its real replica count.
-func (r *ValkeyClusterReconciler) reconcileHibernated(ctx context.Context, vc *cachev1beta1.ValkeyCluster) (ctrl.Result, error) { //nolint:unparam // Result is always zero; kept for the reconcile-helper return shape
+// reconcileHibernated scales all managed StatefulSets to zero (PVCs are
+// retained by the StatefulSet controller) and reports a Hibernated phase.
+// Waking up is just removing/flipping the annotation: the normal reconcile path
+// then rebuilds each StatefulSet at its real replica count.
+func (r *ValkeyClusterReconciler) reconcileHibernated(ctx context.Context, vc *cachev1beta1.ValkeyCluster) error {
 	log := logf.FromContext(ctx)
 
-	var sts appsv1.StatefulSet
-	err := r.Get(ctx, types.NamespacedName{Namespace: vc.Namespace, Name: statefulSetName(vc)}, &sts)
-	switch {
-	case err == nil:
-		if sts.Spec.Replicas == nil || *sts.Spec.Replicas != 0 {
-			sts.Spec.Replicas = ptr.To[int32](0)
-			if err := r.Update(ctx, &sts); err != nil {
-				return ctrl.Result{}, fmt.Errorf("scaling down for hibernation: %w", err)
+	var readyReplicas int32
+	for _, stsName := range managedStatefulSetNames(vc) {
+		var sts appsv1.StatefulSet
+		err := r.Get(ctx, types.NamespacedName{Namespace: vc.Namespace, Name: stsName}, &sts)
+		switch {
+		case err == nil:
+			if sts.Spec.Replicas == nil || *sts.Spec.Replicas != 0 {
+				sts.Spec.Replicas = ptr.To[int32](0)
+				if err := r.Update(ctx, &sts); err != nil {
+					return fmt.Errorf("scaling down %s for hibernation: %w", stsName, err)
+				}
+				log.Info("hibernating: scaled StatefulSet to 0", "name", vc.Name, "statefulset", stsName)
 			}
-			log.Info("hibernating: scaled StatefulSet to 0", "name", vc.Name)
+			if stsName != sentinelStatefulSetName(vc) {
+				readyReplicas += sts.Status.ReadyReplicas
+			}
+		case apierrors.IsNotFound(err):
+			// Nothing to scale down yet.
+		default:
+			return err
 		}
-	case apierrors.IsNotFound(err):
-		// Nothing to scale down yet.
-	default:
-		return ctrl.Result{}, err
 	}
 
-	patch := client.MergeFrom(vc.DeepCopy())
-	vc.Status.Phase = cachev1beta1.PhaseHibernated
-	vc.Status.ReadyReplicas = sts.Status.ReadyReplicas
-	vc.Status.ObservedGeneration = vc.Generation
 	const hibMsg = "cluster is hibernated (scaled to 0); remove the valkey.wellcake.io/hibernate annotation to wake it"
-	setCondition(&vc.Status.Conditions, metav1.Condition{
-		Type:               cachev1beta1.ConditionAvailable,
-		Status:             metav1.ConditionFalse,
-		Reason:             "Hibernated",
-		Message:            hibMsg,
-		ObservedGeneration: vc.Generation,
-		LastTransitionTime: metav1.Now(),
+	return r.patchClusterStatus(ctx, vc, func(st *cachev1beta1.ValkeyClusterStatus) {
+		st.Phase = cachev1beta1.PhaseHibernated
+		st.ReadyReplicas = readyReplicas
+		st.ObservedGeneration = vc.Generation
+		setAvailableAndReadyConditions(vc, false, "Hibernated", hibMsg)
 	})
-	setReadyCondition(&vc.Status, false, "Hibernated", hibMsg)
-	return ctrl.Result{}, r.Status().Patch(ctx, vc, patch)
 }
 
 // handleDeletion runs topology-specific cleanup before removing the finalizer.
@@ -864,30 +791,19 @@ func (r *ValkeyClusterReconciler) reconcileHibernated(ctx context.Context, vc *c
 // teardown). For now it logs and lets the StatefulSet/PVC owner refs do the
 // teardown. PVCs are intentionally not deleted to avoid surprise data loss;
 // operators must remove PVCs manually after CR deletion.
-func (r *ValkeyClusterReconciler) handleDeletion(ctx context.Context, vc *cachev1beta1.ValkeyCluster) (ctrl.Result, error) { //nolint:unparam // Result is always zero; kept for the reconcile-helper return shape
+func (r *ValkeyClusterReconciler) handleDeletion(ctx context.Context, vc *cachev1beta1.ValkeyCluster) error {
 	log := logf.FromContext(ctx)
 	if !controllerutil.ContainsFinalizer(vc, finalizerName) {
-		return ctrl.Result{}, nil
+		return nil
 	}
 	log.Info("ValkeyCluster is being deleted; running cleanup", "name", vc.Name, "topology", vc.Spec.Topology)
 
-	// For Cluster topology we currently do not run reshard-away-from-everything
-	// on delete: the whole cluster is going away, so resharding is pointless
-	// busywork. Per-shard removal during normal operation is handled by the
-	// scale-down Job (runClusterScaleDown). When backups land they will run
-	// here on the way out.
-	// For Sentinel/Replication: StatefulSet GC is sufficient — replicas can
-	// shut down in any order.
-
 	// Drop this cluster's telemetry samples and metric series so neither leaks
 	// for the rest of the operator's lifetime.
-	forgetTelemetry(vc)
+	r.forgetTelemetry(vc)
 
 	controllerutil.RemoveFinalizer(vc, finalizerName)
-	if err := r.Update(ctx, vc); err != nil {
-		return ctrl.Result{}, err
-	}
-	return ctrl.Result{}, nil
+	return r.Update(ctx, vc)
 }
 
 // SetupWithManager wires the controller and owned objects.

@@ -32,6 +32,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	cachev1beta1 "github.com/melancholictheory/wellcake/api/v1beta1"
+	"github.com/melancholictheory/wellcake/internal/valkey"
 )
 
 // minimalCR returns a CR pre-populated with the same defaults the API
@@ -990,20 +991,20 @@ ddd44 demo-3.demo-headless.demo.svc.cluster.local:6379@16379,demo-3.demo-headles
 eee55 demo-4.demo-headless.demo.svc.cluster.local:6379@16379,demo-4.demo-headless.demo.svc.cluster.local slave bbb22 0 0 2 connected
 fff66 demo-5.demo-headless.demo.svc.cluster.local:6379@16379,demo-5.demo-headless.demo.svc.cluster.local slave,fail ccc33 0 0 3 disconnected
 `
-	nodes := parseClusterNodes(raw)
+	nodes := valkey.ParseClusterNodes(raw)
 	if len(nodes) != 6 {
 		t.Fatalf("expected 6 nodes, got %d", len(nodes))
 	}
-	if nodes[0].podName != "demo-0" || !nodes[0].isMaster() {
+	if nodes[0].PodName != "demo-0" || !nodes[0].IsMaster() {
 		t.Errorf("first node should be master demo-0; got %+v", nodes[0])
 	}
-	if !nodes[3].isHealthy() {
+	if !nodes[3].IsHealthy() {
 		t.Errorf("ddd44 should be healthy")
 	}
-	if nodes[5].isHealthy() {
+	if nodes[5].IsHealthy() {
 		t.Errorf("fff66 should NOT be healthy (slave,fail + disconnected)")
 	}
-	if got := slotsCount(nodes[0].slots); got != 5461 {
+	if got := valkey.SlotsCount(nodes[0].Slots); got != 5461 {
 		t.Errorf("demo-0 slot count = %d, want 5461", got)
 	}
 }
@@ -1022,8 +1023,8 @@ func TestSlotsCountHandlesRangesAndSingles(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := slotsCount(tc.tokens); got != tc.want {
-				t.Errorf("slotsCount(%v) = %d, want %d", tc.tokens, got, tc.want)
+			if got := valkey.SlotsCount(tc.tokens); got != tc.want {
+				t.Errorf("SlotsCount(%v) = %d, want %d", tc.tokens, got, tc.want)
 			}
 		})
 	}

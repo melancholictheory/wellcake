@@ -24,6 +24,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	cachev1beta1 "github.com/melancholictheory/wellcake/api/v1beta1"
+	"github.com/melancholictheory/wellcake/internal/valkey"
 )
 
 // loadMTLSClientCert returns the client certificate the operator must present
@@ -175,7 +176,12 @@ func (r *ValkeyClusterReconciler) reloadTLSOnPods(ctx context.Context, vc *cache
 			continue
 		}
 
-		c := dialReplClient(ctx, host, port, password, true, clientCert, 5*time.Second)
+		c := r.valkeyDialer()(ctx, host, port, valkey.DialOptions{
+			Password:   password,
+			UseTLS:     true,
+			ClientCert: clientCert,
+			Timeout:    5 * time.Second,
+		})
 		if c == nil {
 			log.Info("tls reload: cannot dial pod, will retry", "host", host)
 			allServeNew = false
@@ -191,12 +197,12 @@ func (r *ValkeyClusterReconciler) reloadTLSOnPods(ctx context.Context, vc *cache
 			{"tls-key-file", fmt.Sprintf("%s/%s", tlsMountPath, secretKeyTLSKey)},
 			{"tls-ca-cert-file", caCertPath(vc)},
 		} {
-			if err := c.configSet(ctx, p.param, p.path); err != nil {
-				c.close()
+			if err := c.ConfigSet(ctx, p.param, p.path); err != nil {
+				c.Close()
 				return false, fmt.Errorf("tls reload %s: set %s: %w", host, p.param, err)
 			}
 		}
-		c.close()
+		c.Close()
 
 		// Re-check: did the reload pick up the new (synced) file?
 		served, err = servedCertFingerprint(ctx, host, port, clientCert)

@@ -8,7 +8,6 @@ import (
 	"context"
 	"fmt"
 	"sort"
-	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -21,12 +20,14 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	cachev1beta1 "github.com/melancholictheory/wellcake/api/v1beta1"
+	"github.com/melancholictheory/wellcake/internal/valkey"
 )
 
 // ValkeyACLReconciler reconciles a ValkeyACL object.
 type ValkeyACLReconciler struct {
 	client.Client
-	Scheme *runtime.Scheme
+	Scheme       *runtime.Scheme
+	ValkeyDialer valkey.Dialer
 }
 
 // +kubebuilder:rbac:groups=cache.wellcake.io,resources=valkeyacls,verbs=get;list;watch;create;update;patch;delete
@@ -58,7 +59,7 @@ func (r *ValkeyACLReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	var vc cachev1beta1.ValkeyCluster
 	if err := r.Get(ctx, types.NamespacedName{Namespace: acl.Namespace, Name: acl.Spec.ClusterRef.Name}, &vc); err != nil {
 		if apierrors.IsNotFound(err) {
-			return r.markUnavailable(ctx, &acl, "ClusterMissing",
+			return ctrl.Result{}, r.markUnavailable(ctx, &acl, "ClusterMissing",
 				fmt.Sprintf("ValkeyCluster %q not found in namespace %q", acl.Spec.ClusterRef.Name, acl.Namespace))
 		}
 		return ctrl.Result{}, err
@@ -76,12 +77,11 @@ func (r *ValkeyACLReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		notReady = vc.Status.Primary == "" || vc.Status.ReadyReplicas == 0
 	}
 	if notReady {
-		res, err := r.markUnavailable(ctx, &acl, "ClusterNotReady",
-			"target cluster is not ready for ACL writes yet; retrying in 15s")
-		if err == nil {
-			res.RequeueAfter = 15 * time.Second
+		if err := r.markUnavailable(ctx, &acl, "ClusterNotReady",
+			"target cluster is not ready for ACL writes yet; retrying in 15s"); err != nil {
+			return ctrl.Result{}, err
 		}
-		return res, err
+		return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
 	}
 
 	clusterPassword, err := r.lookupClusterPassword(ctx, &vc)
@@ -93,19 +93,15 @@ func (r *ValkeyACLReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	//   - Replication/Standalone/Sentinel: write to the current primary;
 	//     replicas inherit ACLs through replication.
 	//   - Cluster: ACLs are NOT replicated by cluster gossip — apply to
-	//     every node individually (all pod ordinals).
-	port := valkeyPort
-	if tlsEnabled(&vc) {
-		port = valkeyTLSPort
-	}
+	//     every node individually (all pod ordinals, single-STS or per-shard).
+	port := valkeyClientPort(&vc)
 	targets := r.aclTargets(&vc, port)
 	if len(targets) == 0 {
-		res, err := r.markUnavailable(ctx, &acl, "NoTargets",
-			"could not determine any ACL target pods")
-		if err == nil {
-			res.RequeueAfter = 15 * time.Second
+		if err := r.markUnavailable(ctx, &acl, "NoTargets",
+			"could not determine any ACL target pods"); err != nil {
+			return ctrl.Result{}, err
 		}
-		return res, err
+		return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
 	}
 
 	// Resolve user-password secrets once.
@@ -116,12 +112,11 @@ func (r *ValkeyACLReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	reached := r.applyACLFanout(ctx, &acl, &vc, targets, port, clusterPassword, desiredNames, userPasswords)
 
 	if reached == 0 {
-		res, err := r.markUnavailable(ctx, &acl, "PrimaryUnreachable",
-			fmt.Sprintf("could not reach any of %d target nodes", len(targets)))
-		if err == nil {
-			res.RequeueAfter = 15 * time.Second
+		if err := r.markUnavailable(ctx, &acl, "PrimaryUnreachable",
+			fmt.Sprintf("could not reach any of %d target nodes", len(targets))); err != nil {
+			return ctrl.Result{}, err
 		}
-		return res, err
+		return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
 	}
 
 	applied := make([]string, 0, len(desiredNames))
@@ -187,9 +182,16 @@ func (r *ValkeyACLReconciler) applyACLFanout(
 	userPasswords map[string]string,
 ) int {
 	log := logf.FromContext(ctx)
+	dialOpts := valkey.DialOptions{
+		Password:   clusterPassword,
+		UseTLS:     tlsEnabled(vc),
+		ClientCert: loadMTLSClientCert(ctx, r, vc),
+		Timeout:    3 * time.Second,
+	}
+	dial := r.valkeyDialer()
 	reached := 0
 	for _, host := range targets {
-		c := dialReplClient(ctx, host, port, clusterPassword, tlsEnabled(vc), loadMTLSClientCert(ctx, r, vc), 3*time.Second)
+		c := dial(ctx, host, port, dialOpts)
 		if c == nil {
 			log.Info("ACL target unreachable, skipping", "host", host)
 			continue
@@ -199,7 +201,7 @@ func (r *ValkeyACLReconciler) applyACLFanout(
 			if isReservedACLUser(u.Name) {
 				continue
 			}
-			if err := applyACLUser(ctx, c, u, userPasswords[u.Name]); err != nil {
+			if err := c.ACLSetUser(ctx, u.Name, u.Rules, userPasswords[u.Name]); err != nil {
 				log.Error(err, "ACL SETUSER failed", "user", u.Name, "host", host)
 			}
 		}
@@ -207,14 +209,14 @@ func (r *ValkeyACLReconciler) applyACLFanout(
 			if _, keep := desiredNames[prev]; keep || isReservedACLUser(prev) {
 				continue
 			}
-			if err := c.rdb.Do(ctx, "ACL", "DELUSER", prev).Err(); err != nil {
+			if err := c.ACLDelUser(ctx, prev); err != nil {
 				log.Error(err, "ACL DELUSER failed", "user", prev, "host", host)
 			}
 		}
-		if err := c.rdb.Do(ctx, "ACL", "SAVE").Err(); err != nil {
+		if err := c.ACLSave(ctx); err != nil {
 			log.Info("ACL SAVE skipped", "host", host, "err", err.Error())
 		}
-		c.close()
+		c.Close()
 	}
 	return reached
 }
@@ -222,57 +224,35 @@ func (r *ValkeyACLReconciler) applyACLFanout(
 // aclTargets returns the FQDN list to apply ACL changes against, depending on
 // the cluster topology. Replication uses the current primary only (replicas
 // inherit ACLs over replication). Cluster topology has no ACL gossip —
-// every node needs its own SETUSER, so we fan out to every pod ordinal.
+// every node needs its own SETUSER, so we fan out to every data pod
+// (supporting both single-StatefulSet and per-shard layouts).
 func (r *ValkeyACLReconciler) aclTargets(vc *cachev1beta1.ValkeyCluster, _ int32) []string {
-	headless := headlessServiceName(vc)
 	if vc.Spec.Topology == cachev1beta1.TopologyCluster {
-		total := totalReplicas(vc)
-		out := make([]string, 0, total)
-		for i := range total {
-			out = append(out, fmt.Sprintf("%s-%d.%s.%s.svc.cluster.local", statefulSetName(vc), i, headless, vc.Namespace))
+		pods := clusterDataPods(vc)
+		out := make([]string, 0, len(pods))
+		for _, p := range pods {
+			out = append(out, p.host)
 		}
 		return out
 	}
 	if vc.Status.Primary == "" {
 		return nil
 	}
-	return []string{fmt.Sprintf("%s.%s.%s.svc.cluster.local", vc.Status.Primary, headless, vc.Namespace)}
-}
-
-// applyACLUser builds and runs an ACL SETUSER call. We always include the
-// `reset` token so the user state is fully derived from the CR — without it
-// ACL SETUSER is additive and would accumulate drift over time.
-func applyACLUser(ctx context.Context, c *replClient, u cachev1beta1.ValkeyACLUser, password string) error {
-	args := []any{"ACL", "SETUSER", u.Name, "reset"}
-	if u.Rules != "" {
-		for tok := range strings.FieldsSeq(u.Rules) {
-			args = append(args, tok)
-		}
-	}
-	if password != "" {
-		args = append(args, ">"+password)
-	} else {
-		args = append(args, "nopass")
-	}
-	return c.rdb.Do(ctx, args...).Err()
+	return []string{fmt.Sprintf("%s.%s.%s.svc.cluster.local", vc.Status.Primary, headlessServiceName(vc), vc.Namespace)}
 }
 
 func (r *ValkeyACLReconciler) lookupClusterPassword(ctx context.Context, vc *cachev1beta1.ValkeyCluster) (string, error) {
 	if !vc.Spec.AuthEnabled() {
 		return "", nil
 	}
-	name := passwordSecretName(vc)
-	if vc.Spec.Auth.ExistingSecret != "" {
-		name = vc.Spec.Auth.ExistingSecret
-	}
 	var sec corev1.Secret
-	if err := r.Get(ctx, types.NamespacedName{Namespace: vc.Namespace, Name: name}, &sec); err != nil {
+	if err := r.Get(ctx, types.NamespacedName{Namespace: vc.Namespace, Name: authSecretName(vc)}, &sec); err != nil {
 		return "", err
 	}
 	return string(sec.Data[secretKeyPassword]), nil
 }
 
-func (r *ValkeyACLReconciler) markUnavailable(ctx context.Context, acl *cachev1beta1.ValkeyACL, reason, msg string) (ctrl.Result, error) { //nolint:unparam // Result is always zero; kept for the reconcile-helper return shape
+func (r *ValkeyACLReconciler) markUnavailable(ctx context.Context, acl *cachev1beta1.ValkeyACL, reason, msg string) error {
 	patch := client.MergeFrom(acl.DeepCopy())
 	acl.Status.ObservedGeneration = acl.Generation
 	setCondition(&acl.Status.Conditions, metav1.Condition{
@@ -283,7 +263,7 @@ func (r *ValkeyACLReconciler) markUnavailable(ctx context.Context, acl *cachev1b
 		ObservedGeneration: acl.Generation,
 		LastTransitionTime: metav1.Now(),
 	})
-	return ctrl.Result{}, r.Status().Patch(ctx, acl, patch)
+	return r.Status().Patch(ctx, acl, patch)
 }
 
 // SetupWithManager registers the controller.

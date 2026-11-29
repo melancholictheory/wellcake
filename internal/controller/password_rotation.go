@@ -17,6 +17,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	cachev1beta1 "github.com/melancholictheory/wellcake/api/v1beta1"
+	"github.com/melancholictheory/wellcake/internal/valkey"
 )
 
 // reconcilePasswordRotation performs an in-place password rotation with no pod
@@ -137,30 +138,25 @@ func (r *ValkeyClusterReconciler) reconcilePasswordRotation(ctx context.Context,
 // a given node), falling back to the new one so a partially-completed run is
 // retry-safe.
 func (r *ValkeyClusterReconciler) applyPasswordToPods(ctx context.Context, vc *cachev1beta1.ValkeyCluster, oldPw, newPw string) error {
-	port := valkeyPort
-	if tlsEnabled(vc) {
-		port = valkeyTLSPort
-	}
-	useTLS := tlsEnabled(vc)
-	clientCert := loadMTLSClientCert(ctx, r, vc)
+	dialer := r.newClusterDialer(ctx, vc, oldPw)
 	log := logf.FromContext(ctx)
 
 	// onEachPod dials every pod (old password, then new as fallback) and runs fn.
 	// clusterDataPods enumerates the right FQDNs for every topology, including the
 	// per-shard Cluster layout (ADR 0005).
-	onEachPod := func(pass string, fn func(c *replClient) error) error {
+	onEachPod := func(pass string, fn func(c *valkey.Client) error) error {
 		for _, p := range clusterDataPods(vc) {
 			host := p.host
-			c := dialReplClient(ctx, host, port, oldPw, useTLS, clientCert, 5*time.Second)
+			c := dialer.dialDataWithPassword(ctx, host, oldPw, 5*time.Second)
 			if c == nil {
-				c = dialReplClient(ctx, host, port, newPw, useTLS, clientCert, 5*time.Second)
+				c = dialer.dialDataWithPassword(ctx, host, newPw, 5*time.Second)
 			}
 			if c == nil {
 				return fmt.Errorf("rotate %s: unreachable with current or new password", host)
 			}
 			log.Info("password rotation: applying", "pass", pass, "host", host)
 			err := fn(c)
-			c.close()
+			c.Close()
 			if err != nil {
 				return fmt.Errorf("rotate %s (%s): %w", host, pass, err)
 			}
@@ -174,16 +170,16 @@ func (r *ValkeyClusterReconciler) applyPasswordToPods(ctx context.Context, vc *c
 	managed := managedNonDefaultUsers(vc)
 
 	// Pass 1: every node accepts old AND new; replicas adopt the new masterauth.
-	if err := onEachPod("add-new", func(c *replClient) error {
-		if err := c.aclAddDefaultPassword(ctx, newPw); err != nil {
+	if err := onEachPod("add-new", func(c *valkey.Client) error {
+		if err := c.ACLAddDefaultPassword(ctx, newPw); err != nil {
 			return err
 		}
 		for _, u := range managed {
-			if err := c.aclSetManagedUser(ctx, u.name, u.rules, newPw, true); err != nil {
+			if err := c.ACLSetManagedUser(ctx, u.name, u.rules, newPw, true); err != nil {
 				return err
 			}
 		}
-		return c.configSet(ctx, "masterauth", newPw)
+		return c.ConfigSet(ctx, "masterauth", newPw)
 	}); err != nil {
 		return err
 	}
@@ -192,29 +188,29 @@ func (r *ValkeyClusterReconciler) applyPasswordToPods(ctx context.Context, vc *c
 	// data pods accept both, so neither side ever rejects the other, and Sentinel
 	// clients keep working with the new password throughout.
 	for _, step := range []string{"add", "switch"} {
-		if err := r.rotateSentinelPassword(ctx, vc, oldPw, newPw, step); err != nil {
+		if err := r.rotateSentinelPassword(ctx, vc, dialer, oldPw, newPw, step); err != nil {
 			return err
 		}
 	}
 
 	// Pass 2: drop the old password, align requirepass, persist to the aclfile.
-	if err := onEachPod("cutover", func(c *replClient) error {
-		if err := c.aclSetDefaultPassword(ctx, newPw); err != nil {
+	if err := onEachPod("cutover", func(c *valkey.Client) error {
+		if err := c.ACLSetDefaultPassword(ctx, newPw); err != nil {
 			return err
 		}
 		for _, u := range managed {
-			if err := c.aclSetManagedUser(ctx, u.name, u.rules, newPw, false); err != nil {
+			if err := c.ACLSetManagedUser(ctx, u.name, u.rules, newPw, false); err != nil {
 				return err
 			}
 		}
-		if err := c.configSet(ctx, "requirepass", newPw); err != nil {
+		if err := c.ConfigSet(ctx, "requirepass", newPw); err != nil {
 			return err
 		}
-		return c.aclSave(ctx)
+		return c.ACLSave(ctx)
 	}); err != nil {
 		return err
 	}
-	return r.rotateSentinelPassword(ctx, vc, oldPw, newPw, "cutover")
+	return r.rotateSentinelPassword(ctx, vc, dialer, oldPw, newPw, "cutover")
 }
 
 // updatePasswordSecret rewrites the operator-managed password Secret in place.

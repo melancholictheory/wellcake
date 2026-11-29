@@ -85,7 +85,7 @@ const pvcResizeSettleTimeout = 2 * time.Minute
 
 // resizeRequestedAtAnnotation is the RFC 3339 time ensurePVCSize stamps on a
 // data PVC it expands; the rollout waits for that expansion from this time on.
-const resizeRequestedAtAnnotation = "valkey.wellcake.io/resize-requested-at"
+const resizeRequestedAtAnnotation = cachev1beta1.AnnotationResizeRequestedAt
 
 type pvcResizeState int
 
@@ -211,7 +211,7 @@ func nextRolloutStep(pods []rolloutPod, desiredRevision, primary string) rollout
 // a rollout is in progress (caller should requeue soon and skip reactive
 // failover while true, so the two don't fight over the primary).
 func (r *ValkeyClusterReconciler) driveReplicationRollout(
-	ctx context.Context, vc *cachev1beta1.ValkeyCluster, password string, survey []podRole,
+	ctx context.Context, vc *cachev1beta1.ValkeyCluster, dialer *clusterDialer, survey []podRole,
 ) (primary string, inProgress bool, err error) {
 	log := logf.FromContext(ctx)
 	primary = vc.Status.Primary
@@ -267,10 +267,7 @@ func (r *ValkeyClusterReconciler) driveReplicationRollout(
 	case rolloutPromote:
 		// Proactive failover: promote the most up-to-date reachable replica that
 		// is already on the new revision, THEN delete the old primary pod.
-		port := valkeyPort
-		if tlsEnabled(vc) {
-			port = valkeyTLSPort
-		}
+		port := valkeyClientPort(vc)
 		target := bestRolloutTarget(survey, pods, desiredRevision, primary)
 		if target == nil {
 			// No suitable replica yet (still syncing) — wait.
@@ -278,7 +275,7 @@ func (r *ValkeyClusterReconciler) driveReplicationRollout(
 		}
 		log.Info("proactive rollout: promoting replica before restarting primary",
 			"name", vc.Name, "oldPrimary", primary, "newPrimary", podName(vc, target.ordinal))
-		newPrimary := r.promoteReplica(ctx, vc, password, survey, target, port, log)
+		newPrimary := r.promoteReplica(ctx, vc, dialer, survey, target, port, log)
 		if err := r.deletePodByName(ctx, vc, action.pod); err != nil {
 			return newPrimary, true, err
 		}
@@ -469,7 +466,7 @@ func nextClusterRolloutStep(pods []rolloutPod, shards []clusterShard, desiredRev
 // driveClusterRollout advances the Cluster rollout by one step. Returns whether
 // a rollout is in progress (caller requeues quickly while true).
 func (r *ValkeyClusterReconciler) driveClusterRollout(
-	ctx context.Context, vc *cachev1beta1.ValkeyCluster, password string,
+	ctx context.Context, vc *cachev1beta1.ValkeyCluster, dialer *clusterDialer,
 ) (inProgress bool, err error) {
 	log := logf.FromContext(ctx)
 
@@ -503,7 +500,7 @@ func (r *ValkeyClusterReconciler) driveClusterRollout(
 		return false, nil
 	}
 
-	shardStatuses := r.surveyCluster(ctx, vc, password)
+	shardStatuses := r.surveyCluster(ctx, vc, dialer)
 	if len(shardStatuses) == 0 {
 		return true, nil // membership unknown — wait
 	}
@@ -534,7 +531,7 @@ func (r *ValkeyClusterReconciler) driveClusterRollout(
 	case clusterRolloutFailover:
 		log.Info("proactive cluster rollout: CLUSTER FAILOVER on fresh replica before restarting master",
 			"name", vc.Name, "replica", action.pod, "revision", desiredRevision)
-		if err := r.clusterFailoverOnPod(ctx, vc, password, action.pod); err != nil {
+		if err := r.clusterFailoverOnPod(ctx, vc, dialer, action.pod); err != nil {
 			// A failover hiccup is transient — requeue and retry.
 			log.Error(err, "CLUSTER FAILOVER failed", "pod", action.pod)
 		}
@@ -553,16 +550,12 @@ func rolloutRoleLabel(k clusterRolloutKind) string {
 // clusterFailoverOnPod dials a specific replica pod and issues CLUSTER FAILOVER,
 // promoting it to master for its shard (graceful, no data loss).
 func (r *ValkeyClusterReconciler) clusterFailoverOnPod(
-	ctx context.Context, vc *cachev1beta1.ValkeyCluster, password, pod string,
+	ctx context.Context, vc *cachev1beta1.ValkeyCluster, dialer *clusterDialer, pod string,
 ) error {
-	port := valkeyPort
-	if tlsEnabled(vc) {
-		port = valkeyTLSPort
-	}
-	c := dialReplClient(ctx, podFQDN(vc, pod), port, password, tlsEnabled(vc), loadMTLSClientCert(ctx, r, vc), 3*time.Second)
+	c := dialer.dialData(ctx, podFQDN(vc, pod), 3*time.Second)
 	if c == nil {
 		return fmt.Errorf("dial %s for CLUSTER FAILOVER failed", pod)
 	}
-	defer c.close()
-	return c.clusterFailover(ctx)
+	defer c.Close()
+	return c.ClusterFailover(ctx)
 }
