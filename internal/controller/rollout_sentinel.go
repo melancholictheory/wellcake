@@ -301,10 +301,7 @@ var sentinelHandoverTimings = handoverTimings{
 // promoted, points the old master at it and lifts the pause: the held writes
 // then fail with READONLY instead of landing on the old master.
 func (r *ValkeyClusterReconciler) sentinelHandover(ctx context.Context, vc *cachev1beta1.ValkeyCluster, password string, survey []podRole, master string) error {
-	port := valkeyPort
-	if tlsEnabled(vc) {
-		port = valkeyTLSPort
-	}
+	port := valkeyClientPort(vc)
 	cert := loadMTLSClientCert(ctx, r, vc)
 	dial := func(host string) *replClient {
 		return dialReplClient(ctx, host, port, password, tlsEnabled(vc), cert, 2*time.Second)

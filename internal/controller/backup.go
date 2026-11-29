@@ -75,16 +75,9 @@ func (r *ValkeyClusterReconciler) ensureBackupCronJob(ctx context.Context, vc *c
 
 func buildBackupCronJob(vc *cachev1beta1.ValkeyCluster, name string) *batchv1.CronJob {
 	labels := labelsFor(vc)
-	port := valkeyPort
-	tlsArgs := ""
-	if tlsEnabled(vc) {
-		port = valkeyTLSPort
-		tlsArgs = fmt.Sprintf(" --tls --cert %s/tls.crt --key %s/tls.key --cacert %s/ca.crt --insecure", tlsMountPath, tlsMountPath, tlsMountPath)
-	}
-	pwArg := ""
-	if vc.Spec.AuthEnabled() {
-		pwArg = noAuthWarningArgs
-	}
+	port := valkeyClientPort(vc)
+	tlsArgs := valkeyCLITLSArgs(vc)
+	pwArg := valkeyCLIAuthArgs(vc.Spec.AuthEnabled())
 
 	// Single-shard topologies dump the client Service (k8s routes to a ready
 	// pod, which is the primary). Cluster topology fans out: discover masters
@@ -239,40 +232,15 @@ echo "ok"
 
 	env := []corev1.EnvVar{}
 	if vc.Spec.AuthEnabled() {
-		secretName := passwordSecretName(vc)
-		if vc.Spec.Auth.ExistingSecret != "" {
-			secretName = vc.Spec.Auth.ExistingSecret
-		}
 		env = append(env, corev1.EnvVar{
-			Name: envValkeyPassword,
-			ValueFrom: &corev1.EnvVarSource{
-				SecretKeyRef: &corev1.SecretKeySelector{
-					LocalObjectReference: corev1.LocalObjectReference{Name: secretName},
-					Key:                  secretKeyPassword,
-				},
-			},
+			Name:      envValkeyPassword,
+			ValueFrom: secretRef(authSecretName(vc), secretKeyPassword),
 		})
 	}
 
 	awsEnv := []corev1.EnvVar{
-		{
-			Name: envAWSAccessKey,
-			ValueFrom: &corev1.EnvVarSource{
-				SecretKeyRef: &corev1.SecretKeySelector{
-					LocalObjectReference: corev1.LocalObjectReference{Name: s3.CredentialsSecret},
-					Key:                  envAWSAccessKey,
-				},
-			},
-		},
-		{
-			Name: envAWSSecretKey,
-			ValueFrom: &corev1.EnvVarSource{
-				SecretKeyRef: &corev1.SecretKeySelector{
-					LocalObjectReference: corev1.LocalObjectReference{Name: s3.CredentialsSecret},
-					Key:                  envAWSSecretKey,
-				},
-			},
-		},
+		{Name: envAWSAccessKey, ValueFrom: secretRef(s3.CredentialsSecret, envAWSAccessKey)},
+		{Name: envAWSSecretKey, ValueFrom: secretRef(s3.CredentialsSecret, envAWSSecretKey)},
 		{Name: envAWSDefaultRegion, Value: s3.Region},
 		// aws-cli writes its CLI cache under $HOME; running non-root under the
 		// restricted PSA, the default HOME may be unwritable, so point it at tmpfs.

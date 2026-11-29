@@ -130,20 +130,20 @@ func (v *ValkeyClusterCustomValidator) validate(ctx context.Context, vc *cachev1
 
 	var warnings admission.Warnings
 
-	// Cluster restore is per-shard and only semi-automated: the per-shard RDBs
-	// are placed by the restore init container, but cluster assembly is a guided
-	// manual procedure (C2). Warn, and require the {shard} placeholder so the
-	// right snapshot reaches each master ordinal.
+	// Cluster restore is per-shard: the restore init container loads each
+	// master's RDB and the assembly Job reconstructs the slot map from the
+	// backup manifest (C2). Require the {shard} placeholder so the right
+	// snapshot reaches each master ordinal, and remind the caller that shard
+	// count must match the backup.
 	if vc.Spec.Topology == cachev1beta1.TopologyCluster && vc.Spec.RestoreFrom != nil {
 		if !strings.Contains(vc.Spec.RestoreFrom.SourceKey, "{shard}") {
 			return nil, fmt.Errorf("topology=Cluster with restoreFrom requires a {shard} " +
 				"placeholder in spec.restoreFrom.sourceKey (per-shard restore)")
 		}
 		warnings = append(warnings,
-			"topology=Cluster restore is a guided manual procedure: per-shard RDBs are "+
-				"pre-loaded, but cluster assembly (CLUSTER ADDSLOTSRANGE/MEET/REPLICATE) is "+
-				"manual — see docs/runbook.md#cluster-restore. The cluster must have the same "+
-				"shard count as the snapshot.")
+			"topology=Cluster restore loads per-shard RDBs and automatically reassembles "+
+				"the cluster from the backup slot manifest — ensure spec.shards matches the "+
+				"backup's shard count and the manifest file sits alongside the RDB snapshots.")
 	}
 
 	// AR1/EC1: the Durable profile on a Replication topology relies on

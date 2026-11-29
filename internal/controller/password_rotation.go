@@ -137,10 +137,7 @@ func (r *ValkeyClusterReconciler) reconcilePasswordRotation(ctx context.Context,
 // a given node), falling back to the new one so a partially-completed run is
 // retry-safe.
 func (r *ValkeyClusterReconciler) applyPasswordToPods(ctx context.Context, vc *cachev1beta1.ValkeyCluster, oldPw, newPw string) error {
-	port := valkeyPort
-	if tlsEnabled(vc) {
-		port = valkeyTLSPort
-	}
+	port := valkeyClientPort(vc)
 	useTLS := tlsEnabled(vc)
 	clientCert := loadMTLSClientCert(ctx, r, vc)
 	log := logf.FromContext(ctx)

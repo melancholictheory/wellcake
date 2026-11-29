@@ -91,7 +91,7 @@ func sentinelFailoverTimeout(vc *cachev1beta1.ValkeyCluster) int32 {
 // disabled — Sentinel quorum is authoritative.
 func (r *ValkeyClusterReconciler) reconcileSentinel(ctx context.Context, vc *cachev1beta1.ValkeyCluster) (ctrl.Result, error) {
 	if vc.Spec.Sentinel == nil || vc.Spec.Sentinel.Replicas < 3 {
-		return r.setPhase(ctx, vc,
+		return ctrl.Result{}, r.setPhase(ctx, vc,
 			"InvalidSpec", "sentinel.replicas must be >= 3 (recommended odd for quorum)")
 	}
 
@@ -175,19 +175,8 @@ func (r *ValkeyClusterReconciler) reconcileSentinel(ctx context.Context, vc *cac
 			return ctrl.Result{}, rerr
 		}
 		if inProgress {
-			patch := client.MergeFrom(vc.DeepCopy())
-			vc.Status.Phase = cachev1beta1.PhaseUpdating
-			vc.Status.ObservedGeneration = vc.Generation
-			vc.Status.ReadyReplicas = sts.Status.ReadyReplicas
-			setCondition(&vc.Status.Conditions, metav1.Condition{
-				Type:               cachev1beta1.ConditionAvailable,
-				Status:             condStatus(false),
-				Reason:             string(cachev1beta1.PhaseUpdating),
-				Message:            "proactive rolling restart in progress",
-				ObservedGeneration: vc.Generation,
-				LastTransitionTime: metav1.Now(),
-			})
-			if err := r.Status().Patch(ctx, vc, patch); err != nil {
+			if err := r.updateSentinelStatus(ctx, vc, sts, sentinelSTS,
+				cachev1beta1.PhaseUpdating, "proactive rolling restart in progress"); err != nil {
 				return ctrl.Result{}, err
 			}
 			return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
@@ -195,30 +184,18 @@ func (r *ValkeyClusterReconciler) reconcileSentinel(ctx context.Context, vc *cac
 	}
 
 	// Status: ReadyReplicas counts only Valkey data pods. Sentinel readiness
-	// is reflected via a separate condition.
-	patch := client.MergeFrom(vc.DeepCopy())
-	vc.Status.ReadyReplicas = sts.Status.ReadyReplicas
-	vc.Status.ObservedGeneration = vc.Generation
+	// is reflected in the phase/message and Available+Ready conditions.
 	phase := cachev1beta1.PhaseCreating
 	if sts.Status.ReadyReplicas == *sts.Spec.Replicas && sentinelSTS.Status.ReadyReplicas == *sentinelSTS.Spec.Replicas {
 		phase = cachev1beta1.PhaseReady
 	}
-	vc.Status.Phase = phase
-	setCondition(&vc.Status.Conditions, metav1.Condition{
-		Type:               cachev1beta1.ConditionAvailable,
-		Status:             condStatus(phase == cachev1beta1.PhaseReady),
-		Reason:             string(phase),
-		Message:            fmt.Sprintf("valkey %d/%d, sentinel %d/%d", sts.Status.ReadyReplicas, *sts.Spec.Replicas, sentinelSTS.Status.ReadyReplicas, *sentinelSTS.Spec.Replicas),
-		ObservedGeneration: vc.Generation,
-		LastTransitionTime: metav1.Now(),
-	})
 	// Sentinel drift (dead entries, a replica chained out of view) raises no
 	// watch event, so a healthy cluster is still rechecked every minute.
 	res := ctrl.Result{RequeueAfter: time.Minute}
 	if sentinelPending {
 		res.RequeueAfter = 30 * time.Second
 	}
-	return res, r.Status().Patch(ctx, vc, patch)
+	return res, r.updateSentinelStatus(ctx, vc, sts, sentinelSTS, phase, "")
 }
 
 // renderSentinelConf assembles the sentinel.conf served via ConfigMap. The
@@ -230,10 +207,7 @@ func renderSentinelConf(vc *cachev1beta1.ValkeyCluster) string {
 		quorum = vc.Spec.Sentinel.Replicas/2 + 1
 	}
 	primary := fmt.Sprintf("%s-0.%s.%s.svc.cluster.local", statefulSetName(vc), headlessServiceName(vc), vc.Namespace)
-	port := valkeyPort
-	if tlsEnabled(vc) {
-		port = valkeyTLSPort
-	}
+	port := valkeyClientPort(vc)
 
 	conf := fmt.Sprintf(`port %d
 dir %s
@@ -970,10 +944,7 @@ func (r *ValkeyClusterReconciler) repairSentinelDataPods(ctx context.Context, vc
 	if int(masterOrd) >= len(survey) || !survey[masterOrd].reachable || survey[masterOrd].role != roleMaster {
 		return false
 	}
-	port := valkeyPort
-	if tlsEnabled(vc) {
-		port = valkeyTLSPort
-	}
+	port := valkeyClientPort(vc)
 	target := podFQDN(vc, podName(vc, masterOrd))
 	if i := misplacedDataPod(survey, masterOrd, ordinalOf); i >= 0 {
 		s := survey[i]

@@ -349,10 +349,7 @@ func knownDataPods(vc *cachev1beta1.ValkeyCluster) map[string]bool {
 // maybeRecoverClusterQuorum); this check's job is to refuse takeover of a primary
 // that is provably still serving.
 func (r *ValkeyClusterReconciler) primaryStillServing(ctx context.Context, vc *cachev1beta1.ValkeyCluster, password, podName string) bool {
-	port := valkeyPort
-	if tlsEnabled(vc) {
-		port = valkeyTLSPort
-	}
+	port := valkeyClientPort(vc)
 	c := dialReplClient(ctx, podFQDN(vc, podName), port, password,
 		tlsEnabled(vc), loadMTLSClientCert(ctx, r, vc), 2*time.Second)
 	if c == nil {
@@ -374,10 +371,7 @@ func (r *ValkeyClusterReconciler) primaryStillServing(ctx context.Context, vc *c
 func (r *ValkeyClusterReconciler) pickTakeoverReplica(
 	ctx context.Context, vc *cachev1beta1.ValkeyCluster, password string, replicas []clusterNode,
 ) string {
-	port := valkeyPort
-	if tlsEnabled(vc) {
-		port = valkeyTLSPort
-	}
+	port := valkeyClientPort(vc)
 	best := ""
 	var bestOff int64 = -1
 	for _, rep := range replicas {
@@ -466,10 +460,7 @@ func (r *ValkeyClusterReconciler) nodeReady(ctx context.Context, name string) (b
 // every pod so a cluster whose pod-0 is itself a dead primary can still be
 // surveyed and recovered.
 func (r *ValkeyClusterReconciler) dialAnyClusterPod(ctx context.Context, vc *cachev1beta1.ValkeyCluster, password string) *replClient {
-	port := valkeyPort
-	if tlsEnabled(vc) {
-		port = valkeyTLSPort
-	}
+	port := valkeyClientPort(vc)
 	for _, p := range clusterDataPods(vc) {
 		if c := dialReplClient(ctx, p.host, port, password,
 			tlsEnabled(vc), loadMTLSClientCert(ctx, r, vc), 2*time.Second); c != nil {

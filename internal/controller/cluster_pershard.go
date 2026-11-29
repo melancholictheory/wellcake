@@ -249,17 +249,14 @@ func (r *ValkeyClusterReconciler) deleteLeavingShards(ctx context.Context, vc *c
 }
 
 // buildClusterOpJob wraps a cluster-management shell script into a one-shot Job
-// (password env + TLS mount when configured). Shared by the per-shard scale
-// up/down paths (and a natural home for the other cluster Jobs later).
+// (password env + TLS mount when configured). Shared across bootstrap, scale
+// up/down, and reshard Jobs.
 func buildClusterOpJob(vc *cachev1beta1.ValkeyCluster, name, containerName, password, script string) *batchv1.Job {
 	var env []corev1.EnvVar
 	if password != "" {
 		env = append(env, corev1.EnvVar{
-			Name: envValkeyPassword,
-			ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
-				LocalObjectReference: corev1.LocalObjectReference{Name: passwordSecretName(vc)},
-				Key:                  secretKeyPassword,
-			}},
+			Name:      envValkeyPassword,
+			ValueFrom: secretRef(authSecretName(vc), secretKeyPassword),
 		})
 	}
 	var volumes []corev1.Volume

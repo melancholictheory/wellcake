@@ -267,10 +267,7 @@ func (r *ValkeyClusterReconciler) driveReplicationRollout(
 	case rolloutPromote:
 		// Proactive failover: promote the most up-to-date reachable replica that
 		// is already on the new revision, THEN delete the old primary pod.
-		port := valkeyPort
-		if tlsEnabled(vc) {
-			port = valkeyTLSPort
-		}
+		port := valkeyClientPort(vc)
 		target := bestRolloutTarget(survey, pods, desiredRevision, primary)
 		if target == nil {
 			// No suitable replica yet (still syncing) — wait.
@@ -555,10 +552,7 @@ func rolloutRoleLabel(k clusterRolloutKind) string {
 func (r *ValkeyClusterReconciler) clusterFailoverOnPod(
 	ctx context.Context, vc *cachev1beta1.ValkeyCluster, password, pod string,
 ) error {
-	port := valkeyPort
-	if tlsEnabled(vc) {
-		port = valkeyTLSPort
-	}
+	port := valkeyClientPort(vc)
 	c := dialReplClient(ctx, podFQDN(vc, pod), port, password, tlsEnabled(vc), loadMTLSClientCert(ctx, r, vc), 3*time.Second)
 	if c == nil {
 		return fmt.Errorf("dial %s for CLUSTER FAILOVER failed", pod)

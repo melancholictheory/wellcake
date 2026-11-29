@@ -168,14 +168,55 @@ func headlessServiceName(vc *cachev1beta1.ValkeyCluster) string {
 
 func clientServiceName(vc *cachev1beta1.ValkeyCluster) string { return vc.Name }
 
+// valkeyClientPort returns the data-plane port Valkey serves on (6380 with TLS,
+// 6379 without).
+func valkeyClientPort(vc *cachev1beta1.ValkeyCluster) int32 {
+	if tlsEnabled(vc) {
+		return valkeyTLSPort
+	}
+	return valkeyPort
+}
+
+// valkeyCLITLSArgs returns the valkey-cli TLS flags used by operator Jobs and
+// CronJobs (empty when TLS is disabled).
+func valkeyCLITLSArgs(vc *cachev1beta1.ValkeyCluster) string {
+	if !tlsEnabled(vc) {
+		return ""
+	}
+	return fmt.Sprintf(" --tls --cert %s/tls.crt --key %s/tls.key --cacert %s/ca.crt --insecure",
+		tlsMountPath, tlsMountPath, tlsMountPath)
+}
+
+// valkeyCLIAuthArgs returns the valkey-cli auth flags when a password is active.
+func valkeyCLIAuthArgs(authActive bool) string {
+	if !authActive {
+		return ""
+	}
+	return noAuthWarningArgs
+}
+
+// managedStatefulSetNames returns the names of all StatefulSets owned by vc,
+// covering single-STS, per-shard Cluster (ADR 0005), and Sentinel topologies.
+func managedStatefulSetNames(vc *cachev1beta1.ValkeyCluster) []string {
+	if perShardEnabled(vc) {
+		n := shardCountOf(vc)
+		names := make([]string, 0, n)
+		for s := range n {
+			names = append(names, shardStsName(vc, s))
+		}
+		return names
+	}
+	names := []string{statefulSetName(vc)}
+	if vc.Spec.Topology == cachev1beta1.TopologySentinel {
+		names = append(names, sentinelStatefulSetName(vc))
+	}
+	return names
+}
+
 // internalEndpoint is the in-cluster client endpoint (host:port) of the client
 // Service, surfaced in status for consumers (and wrappers like Crossplane).
 func internalEndpoint(vc *cachev1beta1.ValkeyCluster) string {
-	port := valkeyPort
-	if tlsEnabled(vc) {
-		port = valkeyTLSPort
-	}
-	return fmt.Sprintf("%s.%s.svc:%d", clientServiceName(vc), vc.Namespace, port)
+	return fmt.Sprintf("%s.%s.svc:%d", clientServiceName(vc), vc.Namespace, valkeyClientPort(vc))
 }
 
 func statefulSetName(vc *cachev1beta1.ValkeyCluster) string { return vc.Name }
@@ -288,10 +329,7 @@ func valkeyConfigArg(value string) string {
 }
 
 func buildHeadlessService(vc *cachev1beta1.ValkeyCluster) *corev1.Service {
-	port := valkeyPort
-	if tlsEnabled(vc) {
-		port = valkeyTLSPort
-	}
+	port := valkeyClientPort(vc)
 	ports := []corev1.ServicePort{{
 		Name:       appValkey,
 		Port:       port,
@@ -322,10 +360,7 @@ func buildHeadlessService(vc *cachev1beta1.ValkeyCluster) *corev1.Service {
 }
 
 func buildClientService(vc *cachev1beta1.ValkeyCluster) *corev1.Service {
-	port := valkeyPort
-	if tlsEnabled(vc) {
-		port = valkeyTLSPort
-	}
+	port := valkeyClientPort(vc)
 	ports := []corev1.ServicePort{{
 		Name:       appValkey,
 		Port:       port,
@@ -364,10 +399,7 @@ func replicasServiceName(vc *cachev1beta1.ValkeyCluster) string { return vc.Name
 // one that wants to spread reads across replicas only. `<cluster>-primary`
 // selects the primary; `<cluster>-replicas` selects the replicas.
 func buildRoleService(vc *cachev1beta1.ValkeyCluster, name, role string) *corev1.Service {
-	port := valkeyPort
-	if tlsEnabled(vc) {
-		port = valkeyTLSPort
-	}
+	port := valkeyClientPort(vc)
 	selector := labelsFor(vc)
 	selector[roleLabel] = role
 	return &corev1.Service{
@@ -715,10 +747,7 @@ func computeReplBacklog(vc *cachev1beta1.ValkeyCluster) string {
 //   - Cluster: no replicaof — bootstrap Job calls `valkey-cli --cluster create`
 //     once all pods are up; here we only announce stable DNS for gossip.
 func renderInitScript(vc *cachev1beta1.ValkeyCluster) string {
-	port := valkeyPort
-	if tlsEnabled(vc) {
-		port = valkeyTLSPort
-	}
+	port := valkeyClientPort(vc)
 	headless := headlessServiceName(vc)
 	stsName := statefulSetName(vc)
 
@@ -876,10 +905,7 @@ const sentinelPrimaryWaitSeconds = 90
 //   - a pod that starts as a replica with persistence off drops dump.rdb, which
 //     only holds the RDB of an earlier resync, so it never serves stale data.
 func renderSentinelDataRole(vc *cachev1beta1.ValkeyCluster) string {
-	port := valkeyPort
-	if tlsEnabled(vc) {
-		port = valkeyTLSPort
-	}
+	port := valkeyClientPort(vc)
 	dropRDB := ""
 	if persistenceMode(vc) == storageModeNone {
 		dropRDB = fmt.Sprintf("  rm -f %s/dump.rdb\n", dataMountPath)
@@ -1195,10 +1221,7 @@ func buildStatefulSet(vc *cachev1beta1.ValkeyCluster, configHash string, proacti
 	if v := vc.Annotations[restartAnnotation]; v != "" {
 		podAnnotations[restartedAtPodAnnotation] = v
 	}
-	port := valkeyPort
-	if tlsEnabled(vc) {
-		port = valkeyTLSPort
-	}
+	port := valkeyClientPort(vc)
 
 	envVars := []corev1.EnvVar{
 		{Name: "POD_NAMESPACE", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.namespace"}}},
@@ -1492,10 +1515,7 @@ func pdbEnabled(vc *cachev1beta1.ValkeyCluster) bool {
 // and the cluster bus rule.
 func peerPorts(vc *cachev1beta1.ValkeyCluster) []networkingv1.NetworkPolicyPort {
 	proto := corev1.ProtocolTCP
-	port := intstr.FromInt32(valkeyPort)
-	if tlsEnabled(vc) {
-		port = intstr.FromInt32(valkeyTLSPort)
-	}
+	port := intstr.FromInt32(valkeyClientPort(vc))
 	ports := []networkingv1.NetworkPolicyPort{{Protocol: &proto, Port: &port}}
 	if vc.Spec.Topology == cachev1beta1.TopologyCluster {
 		bp := intstr.FromInt32(clusterBusPort)
@@ -1511,10 +1531,7 @@ func peerPorts(vc *cachev1beta1.ValkeyCluster) []networkingv1.NetworkPolicyPort 
 func buildNetworkPolicy(vc *cachev1beta1.ValkeyCluster) *networkingv1.NetworkPolicy {
 	ports := []networkingv1.NetworkPolicyPort{}
 	proto := corev1.ProtocolTCP
-	port := intstr.FromInt32(valkeyPort)
-	if tlsEnabled(vc) {
-		port = intstr.FromInt32(valkeyTLSPort)
-	}
+	port := intstr.FromInt32(valkeyClientPort(vc))
 	ports = append(ports, networkingv1.NetworkPolicyPort{Protocol: &proto, Port: &port})
 	// With metricsFrom set, the exporter port gets its own rule below, so the
 	// allowFrom peers (clients) no longer reach it.
@@ -1737,11 +1754,7 @@ func defaultTopologySpread(vc *cachev1beta1.ValkeyCluster) []corev1.TopologySpre
 }
 
 func buildExporter(vc *cachev1beta1.ValkeyCluster) corev1.Container {
-	port := valkeyPort
-	if tlsEnabled(vc) {
-		port = valkeyTLSPort
-	}
-	return exporterContainer(vc, port, metricsPortName)
+	return exporterContainer(vc, valkeyClientPort(vc), metricsPortName)
 }
 
 // buildSentinelExporter is the exporter sidecar of a Sentinel pod

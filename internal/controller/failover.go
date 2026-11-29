@@ -261,10 +261,7 @@ type podRole struct {
 // surveyReplication dials every pod and collects its replication info.
 // Pods that don't answer within timeout end up with reachable=false.
 func (r *ValkeyClusterReconciler) surveyReplication(ctx context.Context, vc *cachev1beta1.ValkeyCluster, password string) []podRole {
-	port := valkeyPort
-	if tlsEnabled(vc) {
-		port = valkeyTLSPort
-	}
+	port := valkeyClientPort(vc)
 	headless := headlessServiceName(vc)
 	sts := statefulSetName(vc)
 	out := make([]podRole, vc.Spec.Replicas)
@@ -340,10 +337,7 @@ func (r *ValkeyClusterReconciler) reconcileFailover(ctx context.Context, vc *cac
 		return ""
 	}
 
-	port := valkeyPort
-	if tlsEnabled(vc) {
-		port = valkeyTLSPort
-	}
+	port := valkeyClientPort(vc)
 
 	// Happy path: at least one master is reachable. Pick the authoritative one
 	// (most data — see pickAuthoritativeMaster) and force every other reachable
@@ -549,10 +543,7 @@ func (r *ValkeyClusterReconciler) manualFailover(ctx context.Context, vc *cachev
 		return ""
 	}
 
-	port := valkeyPort
-	if tlsEnabled(vc) {
-		port = valkeyTLSPort
-	}
+	port := valkeyClientPort(vc)
 
 	log.Info("manual failover: promoting replica", "name", vc.Name, "pod", podName(vc, target.ordinal))
 	c := dialReplClient(ctx, target.host, port, password, tlsEnabled(vc), loadMTLSClientCert(ctx, r, vc), 2*time.Second)

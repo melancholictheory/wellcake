@@ -109,19 +109,14 @@ func (r *ValkeyClusterReconciler) collectValkeyTelemetry(ctx context.Context, vc
 	if !valkeyImageAtLeast(vc.Spec.Image, 9, 1) {
 		return
 	}
-	port := valkeyPort
-	if tlsEnabled(vc) {
-		port = valkeyTLSPort
-	}
+	port := valkeyClientPort(vc)
 	cert := loadMTLSClientCert(ctx, r, vc)
-	sts := statefulSetName(vc)
-	headless := headlessServiceName(vc)
 
 	minExpiry, haveExpiry := 0.0, false
 	maxUtil, haveUtil := 0.0, false
 
-	for i := int32(0); i < totalReplicas(vc); i++ {
-		host := fmt.Sprintf("%s-%d.%s.%s.svc.cluster.local", sts, i, headless, vc.Namespace)
+	for _, p := range clusterDataPods(vc) {
+		host := p.host
 		c := dialReplClient(ctx, host, port, password, tlsEnabled(vc), cert, 2*time.Second)
 		if c == nil {
 			continue

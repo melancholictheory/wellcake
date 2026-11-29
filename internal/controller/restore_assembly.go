@@ -100,7 +100,7 @@ func (r *ValkeyClusterReconciler) runClusterRestoreAssembly(ctx context.Context,
 			LastTransitionTime: metav1.Now(),
 		})
 		return ctrl.Result{}, r.Status().Patch(ctx, vc, patch)
-	case existing.Status.Failed > *existing.Spec.BackoffLimit:
+	case jobFailed(&existing):
 		// The Job exhausted its retries, but the cluster may actually have formed
 		// (the Job's internal wait-for-ok can expire before gossip converges on a
 		// slow node). Keep requeuing so the clusterFormed check at the top adopts a
@@ -119,16 +119,9 @@ func (r *ValkeyClusterReconciler) runClusterRestoreAssembly(ctx context.Context,
 // reconstructs the cluster from it.
 func buildRestoreAssemblyJob(vc *cachev1beta1.ValkeyCluster, password, name string) *batchv1.Job {
 	labels := labelsFor(vc)
-	port := valkeyPort
-	tlsArgs := ""
-	if tlsEnabled(vc) {
-		port = valkeyTLSPort
-		tlsArgs = fmt.Sprintf(" --tls --cert %s/tls.crt --key %s/tls.key --cacert %s/ca.crt --insecure", tlsMountPath, tlsMountPath, tlsMountPath)
-	}
-	pwArg := ""
-	if password != "" {
-		pwArg = noAuthWarningArgs
-	}
+	port := valkeyClientPort(vc)
+	tlsArgs := valkeyCLITLSArgs(vc)
+	pwArg := valkeyCLIAuthArgs(password != "")
 	shards := int32(0)
 	if vc.Spec.Shards != nil {
 		shards = *vc.Spec.Shards
@@ -264,7 +257,7 @@ echo "manifest:"; cat /work/manifest.txt
 	mounts := []corev1.VolumeMount{{Name: workVolumeName, MountPath: "/work"}}
 	volumes := []corev1.Volume{{Name: workVolumeName, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}}
 	if password != "" {
-		valkeyEnv = append(valkeyEnv, corev1.EnvVar{Name: envValkeyPassword, ValueFrom: secretRef(passwordSecretName(vc), secretKeyPassword)})
+		valkeyEnv = append(valkeyEnv, corev1.EnvVar{Name: envValkeyPassword, ValueFrom: secretRef(authSecretName(vc), secretKeyPassword)})
 	}
 	if tlsEnabled(vc) {
 		volumes = append(volumes, corev1.Volume{
