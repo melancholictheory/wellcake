@@ -13,6 +13,7 @@ import (
 	"time"
 
 	cachev1beta1 "github.com/melancholictheory/wellcake/api/v1beta1"
+	"github.com/melancholictheory/wellcake/internal/valkey"
 )
 
 func TestAnyStale(t *testing.T) {
@@ -185,16 +186,16 @@ func TestReplicasCaughtUp(t *testing.T) {
 
 // handoverMocks starts a master and two replicas, and returns a dial function
 // that reaches them by the names "master", "r1" and "r2". The tests promote r2.
-func handoverMocks(t *testing.T, masterInfo string) (master, r2 *respMock, dial func(string) *replClient) {
+func handoverMocks(t *testing.T, masterInfo string) (master, r2 *respMock, dial func(string) *valkey.Client) {
 	t.Helper()
 	master, r1, r2 := newRespMock(t), newRespMock(t), newRespMock(t)
 	master.setInfo(masterInfo)
 	r1.setInfo("role:slave\r\n")
 	r2.setInfo("role:slave\r\n")
 	byName := map[string]*respMock{"master": master, "r1": r1, "r2": r2}
-	dial = func(name string) *replClient {
+	dial = func(name string) *valkey.Client {
 		host, port := byName[name].hostPort(t)
-		return dialReplClient(context.Background(), host, port, "", false, nil, time.Second)
+		return valkey.Dial(context.Background(), host, port, valkey.DialOptions{Timeout: time.Second})
 	}
 	return master, r2, dial
 }

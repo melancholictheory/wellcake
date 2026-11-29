@@ -7,7 +7,6 @@ package controller
 import (
 	"context"
 	"fmt"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -21,6 +20,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	cachev1beta1 "github.com/melancholictheory/wellcake/api/v1beta1"
+	"github.com/melancholictheory/wellcake/internal/valkey"
 )
 
 // reconcileCluster brings up Cluster-topology objects: shared Services, ConfigMap,
@@ -36,6 +36,8 @@ func (r *ValkeyClusterReconciler) reconcileCluster(ctx context.Context, vc *cach
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	dialer := r.newClusterDialer(ctx, vc, password)
+	r.collectValkeyTelemetry(ctx, vc, dialer)
 
 	// Scheduled backups: the Cluster dump script fans out per shard (see backup.go),
 	// but reconcileCluster previously never created the CronJob — so a Cluster with
@@ -53,7 +55,7 @@ func (r *ValkeyClusterReconciler) reconcileCluster(ctx context.Context, vc *cach
 
 	// Bootstrap is a one-time operation; once status says initialized, never re-run.
 	if !vc.Status.ClusterInitialized && allReady {
-		result, err := r.bootstrapOrRestore(ctx, vc, password)
+		result, err := r.bootstrapOrRestore(ctx, vc, dialer)
 		if err != nil || !result.IsZero() {
 			return result, err
 		}
@@ -67,7 +69,7 @@ func (r *ValkeyClusterReconciler) reconcileCluster(ctx context.Context, vc *cach
 	// (a forced takeover can drop acknowledged writes). This must run even when
 	// not all pods are Ready — an unready majority is exactly the outage it repairs
 	// — so it sits ahead of the allReady-gated scale/reshard/survey steps below.
-	if res, handled, rerr := r.maybeRecoverClusterQuorum(ctx, vc, password); handled {
+	if res, handled, rerr := r.maybeRecoverClusterQuorum(ctx, vc, dialer); handled {
 		return res, rerr
 	}
 
@@ -82,7 +84,7 @@ func (r *ValkeyClusterReconciler) reconcileCluster(ctx context.Context, vc *cach
 	// steady state, the operator drives a config rollout itself under OnDelete —
 	// rolling each shard's replicas first, then CLUSTER FAILOVER to a fresh
 	// replica before restarting the old master pod, so every slot stays served.
-	if res, handled, rerr := r.maybeDriveClusterRollout(ctx, vc, password, want); handled {
+	if res, handled, rerr := r.maybeDriveClusterRollout(ctx, vc, dialer, want); handled {
 		return res, rerr
 	}
 
@@ -92,7 +94,7 @@ func (r *ValkeyClusterReconciler) reconcileCluster(ctx context.Context, vc *cach
 	// bootstrap/scale/failover, so this is cheap.
 	var shardDetails []cachev1beta1.ShardStatus
 	if vc.Status.ClusterInitialized && allReady {
-		shardDetails = r.surveyCluster(ctx, vc, password)
+		shardDetails = r.surveyCluster(ctx, vc, dialer)
 	}
 
 	if err := r.updateClusterStatus(ctx, vc, ready, allReady, shardDetails); err != nil {
@@ -111,12 +113,12 @@ func (r *ValkeyClusterReconciler) reconcileCluster(ctx context.Context, vc *cach
 // flight so the caller skips the steady-state survey/requeue; handled=false when
 // there is nothing to roll and normal reconciliation should continue.
 func (r *ValkeyClusterReconciler) maybeDriveClusterRollout(
-	ctx context.Context, vc *cachev1beta1.ValkeyCluster, password string, want int32,
+	ctx context.Context, vc *cachev1beta1.ValkeyCluster, dialer *clusterDialer, want int32,
 ) (ctrl.Result, bool, error) {
 	if !proactiveRolloutEnabled(vc) || !vc.Status.ClusterInitialized || vc.Status.LastAppliedReplicas != want {
 		return ctrl.Result{}, false, nil
 	}
-	rolling, err := r.driveClusterRollout(ctx, vc, password)
+	rolling, err := r.driveClusterRollout(ctx, vc, dialer)
 	if err != nil {
 		return ctrl.Result{}, true, err
 	}
@@ -216,23 +218,15 @@ func (r *ValkeyClusterReconciler) ensureClusterWorkload(ctx context.Context, vc 
 // restore path when spec.restoreFrom is set (data PVCs already hold restored
 // RDBs, so `--cluster create` would abort on non-empty nodes), otherwise the
 // normal `--cluster create` bootstrap Job.
-func (r *ValkeyClusterReconciler) bootstrapOrRestore(ctx context.Context, vc *cachev1beta1.ValkeyCluster, password string) (ctrl.Result, error) {
+func (r *ValkeyClusterReconciler) bootstrapOrRestore(ctx context.Context, vc *cachev1beta1.ValkeyCluster, dialer *clusterDialer) (ctrl.Result, error) {
 	if vc.Spec.RestoreFrom != nil {
-		return r.reconcileClusterRestore(ctx, vc, password)
+		return r.reconcileClusterRestore(ctx, vc, dialer)
 	}
-	return r.runClusterBootstrap(ctx, vc, password)
+	return r.runClusterBootstrap(ctx, vc, dialer)
 }
 
-// reconcileClusterRestore handles the bootstrap phase when spec.restoreFrom is
-// set on a Cluster topology. We must NOT run `valkey-cli --cluster create`:
-// each master's data PVC already holds a restored RDB (placed by the per-shard
-// restore init container), and `--cluster create` aborts on non-empty nodes.
-// Instead the operator runs an assembly Job that reconstructs the cluster from
-// the backup's slot manifest (CLUSTER ADDSLOTSRANGE / SET-CONFIG-EPOCH / MEET /
-// REPLICATE), so the SAME slot→shard map is restored (C2). It then adopts the
-// cluster (flips ClusterInitialized) once it reports cluster_state:ok.
-func (r *ValkeyClusterReconciler) reconcileClusterRestore(ctx context.Context, vc *cachev1beta1.ValkeyCluster, password string) (ctrl.Result, error) {
-	return r.runClusterRestoreAssembly(ctx, vc, password)
+func (r *ValkeyClusterReconciler) reconcileClusterRestore(ctx context.Context, vc *cachev1beta1.ValkeyCluster, dialer *clusterDialer) (ctrl.Result, error) {
+	return r.runClusterRestoreAssembly(ctx, vc, dialer)
 }
 
 // adoptFormedCluster flips Status.ClusterInitialized for a cluster that is
@@ -257,20 +251,17 @@ func (r *ValkeyClusterReconciler) adoptFormedCluster(ctx context.Context, vc *ca
 // clusterFormed reports whether pod-0 sees a fully-formed cluster
 // (cluster_state:ok with all 16384 slots assigned). Used to detect completion
 // of a manual cluster-restore assembly without ever running `--cluster create`.
-func (r *ValkeyClusterReconciler) clusterFormed(ctx context.Context, vc *cachev1beta1.ValkeyCluster, password string) bool {
-	port := valkeyClientPort(vc)
-	host := clusterAnyPodHost(vc)
-	c := dialReplClient(ctx, host, port, password, tlsEnabled(vc), loadMTLSClientCert(ctx, r, vc), 3*time.Second)
+func (r *ValkeyClusterReconciler) clusterFormed(ctx context.Context, vc *cachev1beta1.ValkeyCluster, dialer *clusterDialer) bool {
+	c := dialer.dialData(ctx, clusterAnyPodHost(vc), 3*time.Second)
 	if c == nil {
 		return false
 	}
-	defer c.close()
-	out, err := c.rdb.Do(ctx, "CLUSTER", "INFO").Text()
+	defer c.Close()
+	info, err := c.ClusterInfoMap(ctx)
 	if err != nil {
 		return false
 	}
-	return strings.Contains(out, "cluster_state:ok") &&
-		strings.Contains(out, "cluster_slots_assigned:16384")
+	return info["cluster_state"] == "ok" && info["cluster_slots_assigned"] == "16384"
 }
 
 // jobFailed reports whether a batch Job has exhausted its BackoffLimit.
@@ -324,7 +315,7 @@ func (r *ValkeyClusterReconciler) ensureOneShotJob(
 // runClusterBootstrap creates an idempotent Job that runs `valkey-cli --cluster create`
 // against all pods. The Job stays around (TTLSecondsAfterFinished=600) so users can
 // inspect it; on Succeeded we flip Status.ClusterInitialized and stop trying.
-func (r *ValkeyClusterReconciler) runClusterBootstrap(ctx context.Context, vc *cachev1beta1.ValkeyCluster, password string) (ctrl.Result, error) {
+func (r *ValkeyClusterReconciler) runClusterBootstrap(ctx context.Context, vc *cachev1beta1.ValkeyCluster, dialer *clusterDialer) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
 	// AR2: idempotency keyed on the actual data plane, not just the status flag.
@@ -333,7 +324,7 @@ func (r *ValkeyClusterReconciler) runClusterBootstrap(ctx context.Context, vc *c
 	// re-adopt it instead of running `--cluster create` again. `--cluster create`
 	// on already-clustered nodes would fail (BootstrapFailed); never re-bootstrap
 	// a live cluster.
-	if r.clusterFormed(ctx, vc, password) {
+	if r.clusterFormed(ctx, vc, dialer) {
 		log.Info("existing formed cluster detected, adopting (status flag was missing)", "name", vc.Name)
 		return r.adoptFormedCluster(ctx, vc, "AdoptedExisting",
 			"cluster already formed on the data plane; adopted without re-bootstrap")
@@ -342,7 +333,7 @@ func (r *ValkeyClusterReconciler) runClusterBootstrap(ctx context.Context, vc *c
 	name := vc.Name + "-bootstrap"
 	_, state, err := r.ensureOneShotJob(ctx, vc, name, func() *batchv1.Job {
 		log.Info("creating cluster bootstrap job", "name", name)
-		return buildBootstrapJob(vc, password, name)
+		return buildBootstrapJob(vc, dialer.password, name)
 	})
 	if err != nil {
 		return ctrl.Result{}, err
@@ -733,148 +724,61 @@ func buildReshardJob(vc *cachev1beta1.ValkeyCluster, password, name string) *bat
 	return buildClusterOpJob(vc, name, "reshard", password, script)
 }
 
-// clusterNode is the parsed form of one line of `CLUSTER NODES`.
-type clusterNode struct {
-	id        string
-	podName   string // extracted from the FQDN if it matches our stable naming.
-	flags     []string
-	masterID  string // empty for masters.
-	slots     []string
-	linkState string // "connected" | "disconnected"
-}
-
-func (n *clusterNode) isMaster() bool {
-	return slices.Contains(n.flags, roleMaster)
-}
-
-func (n *clusterNode) isHealthy() bool {
-	if n.linkState != "connected" {
-		return false
-	}
-	for _, f := range n.flags {
-		if f == "fail" || f == "fail?" || f == "noaddr" {
-			return false
-		}
-	}
-	return true
-}
-
-// parseClusterNodes turns the raw `CLUSTER NODES` output into one entry per
-// node. The expected line format is:
-//
-//	<id> <ip:port@cport[,hostname]> <flags> <master|-> <ping> <pong> <epoch>
-//	<link> <slot> <slot> ...
-//
-// We tolerate the optional ,hostname tail and migrating/importing slot
-// markers ("[N->-targetID]", "[N-<-sourceID]") which we don't add to
-// SlotRanges (they're transitional).
-func parseClusterNodes(raw string) []clusterNode {
-	var out []clusterNode
-	for line := range strings.SplitSeq(strings.TrimSpace(raw), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) < 8 {
-			continue
-		}
-		n := clusterNode{
-			id:        fields[0],
-			flags:     strings.Split(fields[2], ","),
-			linkState: fields[7],
-		}
-		if fields[3] != "-" {
-			n.masterID = fields[3]
-		}
-		// Address field: "host:port@bus[,hostname]". Use the hostname when
-		// present (we set cluster-announce-hostname in the runtime config),
-		// otherwise the host:port part.
-		addr := fields[1]
-		if _, after, ok := strings.Cut(addr, ","); ok {
-			n.podName = podNameFromFQDN(after)
-		} else if before, _, ok := strings.Cut(addr, "@"); ok {
-			n.podName = podNameFromFQDN(before)
-		}
-		// Collect plain "N" or "N-M" slot tokens. Transitional ones
-		// ("[N->-...]", "[N-<-...]") are skipped.
-		for _, tok := range fields[8:] {
-			if strings.HasPrefix(tok, "[") {
-				continue
-			}
-			n.slots = append(n.slots, tok)
-		}
-		out = append(out, n)
-	}
-	return out
-}
-
-// podNameFromFQDN takes "demo-3.demo-headless.demo.svc.cluster.local"
-// (or just "demo-3:6379") and returns "demo-3". Bestow nothing if the
-// input doesn't look like one of our pods — the caller will fall back to
-// the raw address.
-func podNameFromFQDN(s string) string {
-	if i := strings.Index(s, ":"); i >= 0 {
-		s = s[:i]
-	}
-	if i := strings.Index(s, "."); i >= 0 {
-		s = s[:i]
-	}
-	return s
-}
-
 // surveyCluster runs CLUSTER NODES from pod-0 and turns it into the
 // shard-keyed view the operator exposes via status.ShardDetails. The order
 // of returned shards is the order in which masters appear in the output —
 // stable across reconciles because Valkey itself returns nodes sorted by
 // `myself` then by ID, and pod-0 is always the same.
-func (r *ValkeyClusterReconciler) surveyCluster(ctx context.Context, vc *cachev1beta1.ValkeyCluster, password string) []cachev1beta1.ShardStatus {
+func (r *ValkeyClusterReconciler) surveyCluster(ctx context.Context, vc *cachev1beta1.ValkeyCluster, dialer *clusterDialer) []cachev1beta1.ShardStatus {
 	log := logf.FromContext(ctx)
-	port := valkeyClientPort(vc)
-	c := dialReplClient(ctx, clusterAnyPodHost(vc), port, password, tlsEnabled(vc), loadMTLSClientCert(ctx, r, vc), 3*time.Second)
+	c := dialer.dialData(ctx, clusterAnyPodHost(vc), 3*time.Second)
 	if c == nil {
 		log.Info("surveyCluster: pod-0 unreachable, skipping")
 		return nil
 	}
-	defer c.close()
+	defer c.Close()
 
-	raw, err := c.clusterNodes(ctx)
+	raw, err := c.ClusterNodes(ctx)
 	if err != nil {
 		log.Error(err, "CLUSTER NODES failed")
 		return nil
 	}
-	nodes := parseClusterNodes(raw)
+	nodes := valkey.ParseClusterNodes(raw)
 
 	// Build per-master shard records, then attach replicas by masterID.
 	idx := int32(0)
 	byID := map[string]int{} // master ID -> shard index in `shards`
 	var shards []cachev1beta1.ShardStatus
 	for _, n := range nodes {
-		if !n.isMaster() {
+		if !n.IsMaster() {
 			continue
 		}
 		s := cachev1beta1.ShardStatus{
 			Index:         idx,
-			Primary:       n.podName,
-			PrimaryNodeID: n.id,
-			SlotRanges:    n.slots,
-			SlotCount:     slotsCount(n.slots),
+			Primary:       n.PodName,
+			PrimaryNodeID: n.ID,
+			SlotRanges:    n.Slots,
+			SlotCount:     valkey.SlotsCount(n.Slots),
 			Health:        cachev1beta1.ShardHealthReady,
 		}
-		if !n.isHealthy() {
+		if !n.IsHealthy() {
 			s.Health = cachev1beta1.ShardHealthDown
 		}
-		byID[n.id] = len(shards)
+		byID[n.ID] = len(shards)
 		shards = append(shards, s)
 		idx++
 	}
 	for _, n := range nodes {
-		if n.isMaster() || n.masterID == "" {
+		if n.IsMaster() || n.MasterID == "" {
 			continue
 		}
-		sIdx, ok := byID[n.masterID]
+		sIdx, ok := byID[n.MasterID]
 		if !ok {
 			continue
 		}
-		shards[sIdx].Replicas = append(shards[sIdx].Replicas, n.podName)
+		shards[sIdx].Replicas = append(shards[sIdx].Replicas, n.PodName)
 		// Replica down with primary up → shard is Degraded but not Down.
-		if !n.isHealthy() && shards[sIdx].Health == cachev1beta1.ShardHealthReady {
+		if !n.IsHealthy() && shards[sIdx].Health == cachev1beta1.ShardHealthReady {
 			shards[sIdx].Health = cachev1beta1.ShardHealthDegraded
 		}
 	}
@@ -882,7 +786,7 @@ func (r *ValkeyClusterReconciler) surveyCluster(ctx context.Context, vc *cachev1
 	// Second pass: collect repl offsets per shard via INFO replication.
 	// Cheap (one TCP open per pod) and bounded by totalReplicas. Skipped
 	// for shards already marked Down — no primary to ask.
-	r.fillReplicaLag(ctx, vc, password, shards)
+	r.fillReplicaLag(ctx, vc, dialer, shards)
 	return shards
 }
 
@@ -890,10 +794,9 @@ func (r *ValkeyClusterReconciler) surveyCluster(ctx context.Context, vc *cachev1
 // listed by CLUSTER NODES) for INFO replication, then computes MaxLagBytes.
 // Pods that don't answer are silently skipped — failover/availability
 // signals are already covered by ShardStatus.Health.
-func (r *ValkeyClusterReconciler) fillReplicaLag(ctx context.Context, vc *cachev1beta1.ValkeyCluster, password string, shards []cachev1beta1.ShardStatus) {
-	port := valkeyClientPort(vc)
-	dial := func(pod string) *replClient {
-		return dialReplClient(ctx, podFQDN(vc, pod), port, password, tlsEnabled(vc), loadMTLSClientCert(ctx, r, vc), 2*time.Second)
+func (r *ValkeyClusterReconciler) fillReplicaLag(ctx context.Context, vc *cachev1beta1.ValkeyCluster, dialer *clusterDialer, shards []cachev1beta1.ShardStatus) {
+	dial := func(pod string) *valkey.Client {
+		return dialer.dialData(ctx, podFQDN(vc, pod), 2*time.Second)
 	}
 
 	for i := range shards {
@@ -905,8 +808,8 @@ func (r *ValkeyClusterReconciler) fillReplicaLag(ctx context.Context, vc *cachev
 		if pc == nil {
 			continue
 		}
-		info, err := pc.info(ctx)
-		pc.close()
+		info, err := pc.Info(ctx)
+		pc.Close()
 		if err != nil {
 			continue
 		}
@@ -922,8 +825,8 @@ func (r *ValkeyClusterReconciler) fillReplicaLag(ctx context.Context, vc *cachev
 			if rc == nil {
 				continue
 			}
-			rinfo, err := rc.info(ctx)
-			rc.close()
+			rinfo, err := rc.Info(ctx)
+			rc.Close()
 			if err != nil {
 				continue
 			}
@@ -943,25 +846,6 @@ func (r *ValkeyClusterReconciler) fillReplicaLag(ctx context.Context, vc *cachev
 		}
 		s.MaxLagBytes = maxLag
 	}
-}
-
-// slotsCount sums slot tokens like "5461", "12000-12100" into a total count.
-func slotsCount(tokens []string) int32 {
-	var total int32
-	for _, t := range tokens {
-		if i := strings.Index(t, "-"); i > 0 {
-			lo, err1 := strconv.Atoi(t[:i])
-			hi, err2 := strconv.Atoi(t[i+1:])
-			if err1 == nil && err2 == nil && hi >= lo {
-				total += int32(hi - lo + 1)
-			}
-			continue
-		}
-		if _, err := strconv.Atoi(t); err == nil {
-			total++
-		}
-	}
-	return total
 }
 
 // summarizeShards returns the count of fully-Ready shards and a list of

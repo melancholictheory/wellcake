@@ -8,7 +8,6 @@ import (
 	"context"
 	"fmt"
 	"sort"
-	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -21,12 +20,14 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	cachev1beta1 "github.com/melancholictheory/wellcake/api/v1beta1"
+	"github.com/melancholictheory/wellcake/internal/valkey"
 )
 
 // ValkeyACLReconciler reconciles a ValkeyACL object.
 type ValkeyACLReconciler struct {
 	client.Client
-	Scheme *runtime.Scheme
+	Scheme       *runtime.Scheme
+	ValkeyDialer valkey.Dialer
 }
 
 // +kubebuilder:rbac:groups=cache.wellcake.io,resources=valkeyacls,verbs=get;list;watch;create;update;patch;delete
@@ -181,9 +182,16 @@ func (r *ValkeyACLReconciler) applyACLFanout(
 	userPasswords map[string]string,
 ) int {
 	log := logf.FromContext(ctx)
+	dialOpts := valkey.DialOptions{
+		Password:   clusterPassword,
+		UseTLS:     tlsEnabled(vc),
+		ClientCert: loadMTLSClientCert(ctx, r, vc),
+		Timeout:    3 * time.Second,
+	}
+	dial := r.valkeyDialer()
 	reached := 0
 	for _, host := range targets {
-		c := dialReplClient(ctx, host, port, clusterPassword, tlsEnabled(vc), loadMTLSClientCert(ctx, r, vc), 3*time.Second)
+		c := dial(ctx, host, port, dialOpts)
 		if c == nil {
 			log.Info("ACL target unreachable, skipping", "host", host)
 			continue
@@ -193,7 +201,7 @@ func (r *ValkeyACLReconciler) applyACLFanout(
 			if isReservedACLUser(u.Name) {
 				continue
 			}
-			if err := applyACLUser(ctx, c, u, userPasswords[u.Name]); err != nil {
+			if err := c.ACLSetUser(ctx, u.Name, u.Rules, userPasswords[u.Name]); err != nil {
 				log.Error(err, "ACL SETUSER failed", "user", u.Name, "host", host)
 			}
 		}
@@ -201,14 +209,14 @@ func (r *ValkeyACLReconciler) applyACLFanout(
 			if _, keep := desiredNames[prev]; keep || isReservedACLUser(prev) {
 				continue
 			}
-			if err := c.rdb.Do(ctx, "ACL", "DELUSER", prev).Err(); err != nil {
+			if err := c.ACLDelUser(ctx, prev); err != nil {
 				log.Error(err, "ACL DELUSER failed", "user", prev, "host", host)
 			}
 		}
-		if err := c.rdb.Do(ctx, "ACL", "SAVE").Err(); err != nil {
+		if err := c.ACLSave(ctx); err != nil {
 			log.Info("ACL SAVE skipped", "host", host, "err", err.Error())
 		}
-		c.close()
+		c.Close()
 	}
 	return reached
 }
@@ -231,24 +239,6 @@ func (r *ValkeyACLReconciler) aclTargets(vc *cachev1beta1.ValkeyCluster, _ int32
 		return nil
 	}
 	return []string{fmt.Sprintf("%s.%s.%s.svc.cluster.local", vc.Status.Primary, headlessServiceName(vc), vc.Namespace)}
-}
-
-// applyACLUser builds and runs an ACL SETUSER call. We always include the
-// `reset` token so the user state is fully derived from the CR — without it
-// ACL SETUSER is additive and would accumulate drift over time.
-func applyACLUser(ctx context.Context, c *replClient, u cachev1beta1.ValkeyACLUser, password string) error {
-	args := []any{"ACL", "SETUSER", u.Name, "reset"}
-	if u.Rules != "" {
-		for tok := range strings.FieldsSeq(u.Rules) {
-			args = append(args, tok)
-		}
-	}
-	if password != "" {
-		args = append(args, ">"+password)
-	} else {
-		args = append(args, "nopass")
-	}
-	return c.rdb.Do(ctx, args...).Err()
 }
 
 func (r *ValkeyACLReconciler) lookupClusterPassword(ctx context.Context, vc *cachev1beta1.ValkeyCluster) (string, error) {

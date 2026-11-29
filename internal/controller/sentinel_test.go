@@ -8,7 +8,6 @@ import (
 	"context"
 	"strings"
 	"testing"
-	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -18,6 +17,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	cachev1beta1 "github.com/melancholictheory/wellcake/api/v1beta1"
+	"github.com/melancholictheory/wellcake/internal/valkey"
 )
 
 // Unset timings keep the previously hard-coded values, so the Sentinel
@@ -51,7 +51,7 @@ func TestParseSentinelMaster(t *testing.T) {
 	resp2 := []any{"name", "mymaster", "down-after-milliseconds", "5000", "failover-timeout", "60000"}
 	resp3 := map[any]any{"name": "mymaster", "down-after-milliseconds": "5000", "failover-timeout": "60000"}
 	for name, res := range map[string]any{"resp2": resp2, "resp3": resp3} {
-		got, err := parseSentinelMaster(res)
+		got, err := valkey.ParseSentinelMaster(res)
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
@@ -59,7 +59,7 @@ func TestParseSentinelMaster(t *testing.T) {
 			t.Errorf("%s: parsed %v", name, got)
 		}
 	}
-	if _, err := parseSentinelMaster("unexpected"); err == nil {
+	if _, err := valkey.ParseSentinelMaster("unexpected"); err == nil {
 		t.Error("expected an error for an unexpected reply type")
 	}
 }
@@ -95,11 +95,11 @@ func TestSyncSentinelTimings(t *testing.T) {
 			m := newRespMock(t)
 			m.sentinelMaster = append([]string{"name", "mymaster"}, tc.current...)
 			host, port := m.hostPort(t)
-			c := dialReplClient(context.Background(), host, port, "", false, nil, 2*time.Second)
+			c := dialMock(host, port)
 			if c == nil {
 				t.Fatal("dial nil")
 			}
-			defer c.close()
+			defer c.Close()
 
 			changed, err := syncSentinelTimings(context.Background(), c, want)
 			if err != nil {
@@ -139,8 +139,14 @@ func TestApplySentinelTimingsSkipsPodsNotReady(t *testing.T) {
 		scheme := runtime.NewScheme()
 		_ = clientgoscheme.AddToScheme(scheme)
 		_ = cachev1beta1.AddToScheme(scheme)
-		r := &ValkeyClusterReconciler{Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build(), Scheme: scheme}
-		return r.applySentinelTimings(context.Background(), vc, "")
+		r := &ValkeyClusterReconciler{
+			Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build(),
+			Scheme: scheme,
+			ValkeyDialer: func(_ context.Context, _ string, _ int32, _ valkey.DialOptions) *valkey.Client {
+				return nil
+			},
+		}
+		return r.applySentinelTimings(context.Background(), vc, r.newClusterDialer(context.Background(), vc, ""))
 	}
 
 	if pending() {

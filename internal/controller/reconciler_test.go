@@ -28,7 +28,12 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	cachev1beta1 "github.com/melancholictheory/wellcake/api/v1beta1"
+	"github.com/melancholictheory/wellcake/internal/valkey"
 )
+
+func unreachableDialer(_ context.Context, _ string, _ int32, _ valkey.DialOptions) *valkey.Client {
+	return nil
+}
 
 // newTestScheme registers every API the reconciler touches so the fake
 // client can serve typed Get/List/Create/Update calls for them.
@@ -106,7 +111,7 @@ func TestAdoptFormedClusterFlipsInitialized(t *testing.T) {
 	}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(vc).
 		WithStatusSubresource(&cachev1beta1.ValkeyCluster{}).Build()
-	r := &ValkeyClusterReconciler{Client: c, Scheme: scheme}
+	r := &ValkeyClusterReconciler{Client: c, Scheme: scheme, ValkeyDialer: unreachableDialer}
 
 	if _, err := r.adoptFormedCluster(context.Background(), vc, "AdoptedExisting", "adopted"); err != nil {
 		t.Fatalf("adoptFormedCluster: %v", err)
@@ -230,7 +235,7 @@ func TestReconcileFinalizerLifecycle(t *testing.T) {
 	}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(vc).
 		WithStatusSubresource(&cachev1beta1.ValkeyCluster{}).Build()
-	r := &ValkeyClusterReconciler{Client: c, Scheme: scheme}
+	r := &ValkeyClusterReconciler{Client: c, Scheme: scheme, ValkeyDialer: unreachableDialer}
 	key := types.NamespacedName{Name: vc.Name, Namespace: vc.Namespace}
 
 	// First reconcile attaches the finalizer.
@@ -261,7 +266,7 @@ func TestReconcileClusterRequiresShards(t *testing.T) {
 	}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(vc).
 		WithStatusSubresource(&cachev1beta1.ValkeyCluster{}).Build()
-	r := &ValkeyClusterReconciler{Client: c, Scheme: scheme}
+	r := &ValkeyClusterReconciler{Client: c, Scheme: scheme, ValkeyDialer: unreachableDialer}
 	key := types.NamespacedName{Name: vc.Name, Namespace: vc.Namespace}
 
 	reconcileUntilStable(t, r, key)
@@ -286,7 +291,7 @@ func TestReconcileSentinelRequiresSentinelSpec(t *testing.T) {
 	}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(vc).
 		WithStatusSubresource(&cachev1beta1.ValkeyCluster{}).Build()
-	r := &ValkeyClusterReconciler{Client: c, Scheme: scheme}
+	r := &ValkeyClusterReconciler{Client: c, Scheme: scheme, ValkeyDialer: unreachableDialer}
 	key := types.NamespacedName{Name: vc.Name, Namespace: vc.Namespace}
 
 	reconcileUntilStable(t, r, key)
@@ -546,7 +551,7 @@ func TestReconcileClusterScaleUpHoldThenAdvance(t *testing.T) {
 	}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(vc).
 		WithStatusSubresource(&cachev1beta1.ValkeyCluster{}).Build()
-	r := &ValkeyClusterReconciler{Client: c, Scheme: scheme}
+	r := &ValkeyClusterReconciler{Client: c, Scheme: scheme, ValkeyDialer: unreachableDialer}
 
 	reconcileUntilStable(t, r, types.NamespacedName{Name: "cl", Namespace: "ns"})
 
@@ -581,7 +586,7 @@ func TestReconcileHibernateScalesToZero(t *testing.T) {
 	}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(vc, sts).
 		WithStatusSubresource(&cachev1beta1.ValkeyCluster{}).Build()
-	r := &ValkeyClusterReconciler{Client: c, Scheme: scheme}
+	r := &ValkeyClusterReconciler{Client: c, Scheme: scheme, ValkeyDialer: unreachableDialer}
 	key := types.NamespacedName{Name: "h", Namespace: "ns"}
 
 	reconcileUntilStable(t, r, key)
@@ -629,7 +634,7 @@ func TestReconcileClusterReshardOnAnnotation(t *testing.T) {
 	}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(vc, sts).
 		WithStatusSubresource(&cachev1beta1.ValkeyCluster{}).Build()
-	r := &ValkeyClusterReconciler{Client: c, Scheme: scheme}
+	r := &ValkeyClusterReconciler{Client: c, Scheme: scheme, ValkeyDialer: unreachableDialer}
 	key := types.NamespacedName{Name: "cl", Namespace: "ns"}
 
 	reconcileUntilStable(t, r, key)

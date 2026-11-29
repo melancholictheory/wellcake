@@ -53,13 +53,13 @@ func clusterRestoreManifestKey(sourceKey string) string {
 // runClusterRestoreAssembly drives the assembly Job, mirroring runClusterBootstrap:
 // if the cluster is already formed it adopts it; otherwise it creates the Job and
 // flips ClusterInitialized once the Job succeeds.
-func (r *ValkeyClusterReconciler) runClusterRestoreAssembly(ctx context.Context, vc *cachev1beta1.ValkeyCluster, password string) (ctrl.Result, error) {
+func (r *ValkeyClusterReconciler) runClusterRestoreAssembly(ctx context.Context, vc *cachev1beta1.ValkeyCluster, dialer *clusterDialer) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
 	// Idempotency on the data plane: an already-assembled cluster (e.g. the Job
 	// ran, status was lost, or a manual assembly happened) is adopted, never
 	// re-assembled — ADDSLOTSRANGE on a node that already owns slots would error.
-	if r.clusterFormed(ctx, vc, password) {
+	if r.clusterFormed(ctx, vc, dialer) {
 		log.Info("cluster restore: assembled cluster detected, adopting", "name", vc.Name)
 		return r.adoptFormedCluster(ctx, vc, "RestoreAssembled",
 			"cluster assembled from restoreFrom adopted")
@@ -71,7 +71,7 @@ func (r *ValkeyClusterReconciler) runClusterRestoreAssembly(ctx context.Context,
 	var existing batchv1.Job
 	err := r.Get(ctx, key, &existing)
 	if apierrors.IsNotFound(err) {
-		job := buildRestoreAssemblyJob(vc, password, name)
+		job := buildRestoreAssemblyJob(vc, dialer.password, name)
 		if err := controllerutil.SetControllerReference(vc, job, r.Scheme); err != nil {
 			return ctrl.Result{}, err
 		}

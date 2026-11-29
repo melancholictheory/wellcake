@@ -7,30 +7,30 @@ package controller
 import (
 	"context"
 	"testing"
-	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	cachev1beta1 "github.com/melancholictheory/wellcake/api/v1beta1"
+	"github.com/melancholictheory/wellcake/internal/valkey"
 )
 
 func TestPickSentinelToReset(t *testing.T) {
-	healthy := func(ord int32, others, stale int) sentinelView {
-		return sentinelView{ordinal: ord, master: "s-1.s-headless:6379", flags: "master", otherSentinels: others, staleReplicas: stale}
+	healthy := func(ord int32, others, stale int) valkey.SentinelView {
+		return valkey.SentinelView{Ordinal: ord, Master: "s-1.s-headless:6379", Flags: "master", OtherSentinels: others, StaleReplicas: stale}
 	}
 	cases := []struct {
 		name  string
-		views []sentinelView
+		views []valkey.SentinelView
 		want  int32
 	}{
-		{"clean", []sentinelView{healthy(0, 2, 0), healthy(1, 2, 0), healthy(2, 2, 0)}, -1},
-		{"ghost Sentinel", []sentinelView{healthy(0, 2, 0), healthy(1, 3, 0), healthy(2, 3, 0)}, 1},
-		{"stale replica entries", []sentinelView{healthy(0, 2, 0), healthy(1, 2, 0), healthy(2, 2, 2)}, 2},
-		{"a Sentinel is not up", []sentinelView{healthy(0, 3, 0), healthy(1, 3, 0)}, -1},
-		{"just reset, still finding peers", []sentinelView{healthy(0, 1, 0), healthy(1, 3, 0), healthy(2, 3, 0)}, -1},
-		{"master down", []sentinelView{{ordinal: 0, master: "m:6379", flags: "master,s_down", otherSentinels: 3}, healthy(1, 3, 0), healthy(2, 3, 0)}, -1},
-		{"failover in progress", []sentinelView{{ordinal: 0, master: "m:6379", flags: "master,failover_in_progress", otherSentinels: 3}, healthy(1, 3, 0), healthy(2, 3, 0)}, -1},
-		{"Sentinels disagree on the master", []sentinelView{{ordinal: 0, master: "other:6379", flags: "master", otherSentinels: 3}, healthy(1, 3, 0), healthy(2, 3, 0)}, -1},
+		{"clean", []valkey.SentinelView{healthy(0, 2, 0), healthy(1, 2, 0), healthy(2, 2, 0)}, -1},
+		{"ghost Sentinel", []valkey.SentinelView{healthy(0, 2, 0), healthy(1, 3, 0), healthy(2, 3, 0)}, 1},
+		{"stale replica entries", []valkey.SentinelView{healthy(0, 2, 0), healthy(1, 2, 0), healthy(2, 2, 2)}, 2},
+		{"a Sentinel is not up", []valkey.SentinelView{healthy(0, 3, 0), healthy(1, 3, 0)}, -1},
+		{"just reset, still finding peers", []valkey.SentinelView{healthy(0, 1, 0), healthy(1, 3, 0), healthy(2, 3, 0)}, -1},
+		{"master down", []valkey.SentinelView{{Ordinal: 0, Master: "m:6379", Flags: "master,s_down", OtherSentinels: 3}, healthy(1, 3, 0), healthy(2, 3, 0)}, -1},
+		{"failover in progress", []valkey.SentinelView{{Ordinal: 0, Master: "m:6379", Flags: "master,failover_in_progress", OtherSentinels: 3}, healthy(1, 3, 0), healthy(2, 3, 0)}, -1},
+		{"Sentinels disagree on the master", []valkey.SentinelView{{Ordinal: 0, Master: "other:6379", Flags: "master", OtherSentinels: 3}, healthy(1, 3, 0), healthy(2, 3, 0)}, -1},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -56,20 +56,20 @@ func TestSentinelViewCountsStaleReplicas(t *testing.T) {
 		{"name", "s-3.s-headless:6379", "ip", "s-3.s-headless", "flags", "slave"},
 	}
 	host, port := m.hostPort(t)
-	c := dialReplClient(context.Background(), host, port, "", false, nil, 2*time.Second)
+	c := dialMock(host, port)
 	if c == nil {
 		t.Fatal("dial mock")
 	}
-	defer c.close()
+	defer c.Close()
 	// spec.replicas is 3: s-4 was scaled down, s-2 is restarting, and s-3 is
 	// not down (a scale-up the Sentinels already know about).
 	scaledDown := func(host string) bool { return host == "s-3.s-headless" || host == "s-4.s-headless" }
-	v, err := c.sentinelView(context.Background(), "mymaster", scaledDown)
+	v, err := c.SentinelView(context.Background(), "mymaster", scaledDown)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if v.master != "s-1.s-headless:6379" || v.flags != "master" || v.otherSentinels != 3 || v.staleReplicas != 2 {
-		t.Errorf("sentinelView = %+v", v)
+	if v.Master != "s-1.s-headless:6379" || v.Flags != "master" || v.OtherSentinels != 3 || v.StaleReplicas != 2 {
+		t.Errorf("SentinelView = %+v", v)
 	}
 }
 

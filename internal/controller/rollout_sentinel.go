@@ -19,6 +19,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	cachev1beta1 "github.com/melancholictheory/wellcake/api/v1beta1"
+	"github.com/melancholictheory/wellcake/internal/valkey"
 )
 
 // Proactive rolling restart (ADR 0004), Sentinel topology.
@@ -50,7 +51,7 @@ import (
 // driveSentinelRollout advances the Sentinel-topology rollout by one step.
 // Returns whether a rollout is in progress (caller requeues quickly while true).
 func (r *ValkeyClusterReconciler) driveSentinelRollout(
-	ctx context.Context, vc *cachev1beta1.ValkeyCluster, password string,
+	ctx context.Context, vc *cachev1beta1.ValkeyCluster, dialer *clusterDialer,
 ) (inProgress bool, err error) {
 	log := logf.FromContext(ctx)
 
@@ -81,7 +82,7 @@ func (r *ValkeyClusterReconciler) driveSentinelRollout(
 		// Until we can see it, wait rather than guess — a wrong "primary" would
 		// make nextRolloutStep treat the real master as a stale replica and delete
 		// it directly, defeating the whole point.
-		survey := r.surveyReplication(ctx, vc, password)
+		survey := r.surveyReplication(ctx, vc, dialer)
 		master := sentinelDataMaster(vc, survey)
 		if master == "" {
 			if countReachableMasters(survey) > 1 {
@@ -112,7 +113,7 @@ func (r *ValkeyClusterReconciler) driveSentinelRollout(
 			// demoted and rolled as a stale replica on the next pass.
 			log.Info("proactive sentinel rollout: handing the master over before restarting it",
 				"name", vc.Name, "master", action.pod, "revision", dataRev)
-			if err := r.sentinelHandover(ctx, vc, password, survey, action.pod); err != nil {
+			if err := r.sentinelHandover(ctx, vc, dialer, survey, action.pod); err != nil {
 				// A failover already in flight, replicas that did not catch up, or a
 				// transient dial error — requeue and re-evaluate. We never delete the
 				// master directly.
@@ -258,18 +259,17 @@ func (r *ValkeyClusterReconciler) listSentinelRolloutPods(ctx context.Context, v
 // monitored master over to a replica. Any Sentinel can accept the command — it
 // propagates through the quorum — so we try pods in order and return the first
 // one's verdict (including the harmless "already in progress" error).
-func (r *ValkeyClusterReconciler) issueSentinelFailover(ctx context.Context, vc *cachev1beta1.ValkeyCluster, password string) error {
-	port := sentinelListenPort(vc)
+func (r *ValkeyClusterReconciler) issueSentinelFailover(ctx context.Context, vc *cachev1beta1.ValkeyCluster, dialer *clusterDialer) error {
 	var lastErr error
 	for i := int32(0); i < vc.Spec.Sentinel.Replicas; i++ {
 		host := sentinelPodFQDN(vc, i)
-		c := dialReplClient(ctx, host, port, password, tlsEnabled(vc), loadMTLSClientCert(ctx, r, vc), 3*time.Second)
+		c := dialer.dialSentinel(ctx, host)
 		if c == nil {
 			lastErr = fmt.Errorf("dial sentinel %s failed", host)
 			continue
 		}
-		err := c.sentinelFailover(ctx, sentinelMasterName)
-		c.close()
+		err := c.SentinelFailover(ctx, sentinelMasterName)
+		c.Close()
 		return err // reached a Sentinel; its verdict is authoritative
 	}
 	return lastErr
@@ -300,11 +300,10 @@ var sentinelHandoverTimings = handoverTimings{
 // offset, runs SENTINEL FAILOVER, waits for a replica to report itself
 // promoted, points the old master at it and lifts the pause: the held writes
 // then fail with READONLY instead of landing on the old master.
-func (r *ValkeyClusterReconciler) sentinelHandover(ctx context.Context, vc *cachev1beta1.ValkeyCluster, password string, survey []podRole, master string) error {
+func (r *ValkeyClusterReconciler) sentinelHandover(ctx context.Context, vc *cachev1beta1.ValkeyCluster, dialer *clusterDialer, survey []podRole, master string) error {
 	port := valkeyClientPort(vc)
-	cert := loadMTLSClientCert(ctx, r, vc)
-	dial := func(host string) *replClient {
-		return dialReplClient(ctx, host, port, password, tlsEnabled(vc), cert, 2*time.Second)
+	dial := func(host string) *valkey.Client {
+		return dialer.dialData(ctx, host, 2*time.Second)
 	}
 	var masterHost string
 	var replicaHosts []string
@@ -316,13 +315,13 @@ func (r *ValkeyClusterReconciler) sentinelHandover(ctx context.Context, vc *cach
 			replicaHosts = append(replicaHosts, s.host)
 		}
 	}
-	failover := func() error { return r.issueSentinelFailover(ctx, vc, password) }
+	failover := func() error { return r.issueSentinelFailover(ctx, vc, dialer) }
 	return handOverMaster(ctx, dial, failover, masterHost, replicaHosts, port, sentinelHandoverTimings)
 }
 
 // handOverMaster runs the handover described on sentinelHandover. dial and
 // failover are parameters so tests can run it against in-process servers.
-func handOverMaster(ctx context.Context, dial func(host string) *replClient, failover func() error,
+func handOverMaster(ctx context.Context, dial func(host string) *valkey.Client, failover func() error,
 	masterHost string, replicaHosts []string, port int32, t handoverTimings) (err error) {
 	if masterHost == "" || len(replicaHosts) == 0 {
 		return errors.New("no master or no replica to hand over to")
@@ -331,25 +330,25 @@ func handOverMaster(ctx context.Context, dial func(host string) *replClient, fai
 	if mc == nil {
 		return fmt.Errorf("dial master %s failed", masterHost)
 	}
-	defer mc.close()
+	defer mc.Close()
 	// Do not pause the writes for replicas that are not even linked: they cannot
 	// catch up, so the pause would only cost writes on every retry.
-	if info, err := mc.info(ctx); err != nil || !replicasLinked(info, len(replicaHosts)) {
+	if info, err := mc.Info(ctx); err != nil || !replicasLinked(info, len(replicaHosts)) {
 		return fmt.Errorf("not every replica is linked to the master %s", masterHost)
 	}
-	if err := mc.clientPauseWrite(ctx, t.pause); err != nil {
+	if err := mc.ClientPauseWrite(ctx, t.pause); err != nil {
 		return fmt.Errorf("CLIENT PAUSE: %w", err)
 	}
 	// Lift the pause on every path, and only after the REPLICAOF below when
 	// there is one.
 	defer func() {
-		if uerr := mc.clientUnpause(context.WithoutCancel(ctx)); uerr != nil && err == nil {
+		if uerr := mc.ClientUnpause(context.WithoutCancel(ctx)); uerr != nil && err == nil {
 			err = fmt.Errorf("CLIENT UNPAUSE: %w", uerr)
 		}
 	}()
 
 	if err := wait.PollUntilContextTimeout(ctx, t.poll, t.catchUp, true, func(ctx context.Context) (bool, error) {
-		info, err := mc.info(ctx)
+		info, err := mc.Info(ctx)
 		return err == nil && replicasCaughtUp(info), nil
 	}); err != nil {
 		return fmt.Errorf("the replicas did not catch up with the master: %w", err)
@@ -362,10 +361,10 @@ func handOverMaster(ctx context.Context, dial func(host string) *replClient, fai
 		return fmt.Errorf("SENTINEL FAILOVER: %w", err)
 	}
 
-	replicas := make(map[string]*replClient, len(replicaHosts))
+	replicas := make(map[string]*valkey.Client, len(replicaHosts))
 	defer func() {
 		for _, c := range replicas {
-			c.close()
+			c.Close()
 		}
 	}()
 	var promoted string
@@ -378,7 +377,7 @@ func handOverMaster(ctx context.Context, dial func(host string) *replClient, fai
 				}
 				replicas[h] = c
 			}
-			if info, err := c.info(ctx); err == nil && info["role"] == roleMaster {
+			if info, err := c.Info(ctx); err == nil && info["role"] == roleMaster {
 				promoted = h
 				return true, nil
 			}
@@ -387,7 +386,7 @@ func handOverMaster(ctx context.Context, dial func(host string) *replClient, fai
 	}); err != nil {
 		return fmt.Errorf("no replica was promoted: %w", err)
 	}
-	if err := mc.replicaOf(ctx, promoted, port); err != nil {
+	if err := mc.ReplicaOf(ctx, promoted, port); err != nil {
 		return fmt.Errorf("REPLICAOF %s on the old master: %w", promoted, err)
 	}
 	return nil

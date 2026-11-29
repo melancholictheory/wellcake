@@ -105,26 +105,24 @@ func forgetTelemetry(vc *cachev1beta1.ValkeyCluster) {
 // collectValkeyTelemetry dials the managed pods once and publishes the INFO-derived
 // signals. Both fields are Valkey 9.1+, so older images are skipped entirely.
 // Failures are silent by design: telemetry must never fail a reconcile.
-func (r *ValkeyClusterReconciler) collectValkeyTelemetry(ctx context.Context, vc *cachev1beta1.ValkeyCluster, password string) {
+func (r *ValkeyClusterReconciler) collectValkeyTelemetry(ctx context.Context, vc *cachev1beta1.ValkeyCluster, dialer *clusterDialer) {
 	if !valkeyImageAtLeast(vc.Spec.Image, 9, 1) {
 		return
 	}
-	port := valkeyClientPort(vc)
-	cert := loadMTLSClientCert(ctx, r, vc)
 
 	minExpiry, haveExpiry := 0.0, false
 	maxUtil, haveUtil := 0.0, false
 
 	for _, p := range clusterDataPods(vc) {
 		host := p.host
-		c := dialReplClient(ctx, host, port, password, tlsEnabled(vc), cert, 2*time.Second)
+		c := dialer.dialData(ctx, host, 2*time.Second)
 		if c == nil {
 			continue
 		}
 		// One INFO pass per pod: the TLS fields and the active-time counters live in
 		// different sections, and `everything` avoids depending on their names.
-		info, err := c.infoSection(ctx, "everything")
-		c.close()
+		info, err := c.InfoSection(ctx, "everything")
+		c.Close()
 		if err != nil {
 			continue
 		}

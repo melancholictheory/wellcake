@@ -16,6 +16,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	cachev1beta1 "github.com/melancholictheory/wellcake/api/v1beta1"
+	"github.com/melancholictheory/wellcake/internal/valkey"
 )
 
 func mkFencePod(node string, phase corev1.PodPhase, ready bool) *corev1.Pod {
@@ -140,7 +141,7 @@ func TestQuorumDownDebounce(t *testing.T) {
 // TestCountMasters checks the majority-gate input: only fail/fail?-free,
 // connected masters count as able to vote.
 func TestCountMasters(t *testing.T) {
-	nodes := parseClusterNodes(
+	nodes := valkey.ParseClusterNodes(
 		"a 10.0.0.1:6379@16379,c-0 master - 0 0 1 connected 0-5460\n" +
 			"b 10.0.0.2:6379@16379,c-1 master - 0 0 2 connected 5461-10922\n" +
 			"c 10.0.0.3:6379@16379,c-2 master,fail - 0 0 3 disconnected 10923-16383\n" +
@@ -157,8 +158,8 @@ func TestCountMasters(t *testing.T) {
 		t.Fatal("majority gate would fire with a surviving quorum (2 of 3)")
 	}
 	// Lose a second master → 1 healthy of 3 → 1*2 <= 3 → gate fires.
-	nodes[1].flags = []string{"master", "fail"}
-	nodes[1].linkState = "disconnected"
+	nodes[1].Flags = []string{"master", "fail"}
+	nodes[1].LinkState = "disconnected"
 	if h, tot := countMasters(nodes); h*2 > tot {
 		t.Fatalf("majority gate should fire at %d/%d healthy", h, tot)
 	}
@@ -212,12 +213,12 @@ func TestRecoverableShardsFenceGate(t *testing.T) {
 	).Build()
 	r := &ValkeyClusterReconciler{Client: c, Scheme: scheme}
 
-	nodes := []clusterNode{
-		{id: "m0", podName: "qtest-0", flags: []string{"master", "fail"}, linkState: "disconnected"},  // known but NOT fenced
-		{id: "m1", podName: "10.0.0.9", flags: []string{"master", "fail"}, linkState: "disconnected"}, // unknown name (bare IP)
-		{id: "r0", podName: "qtest-3", flags: []string{"slave"}, masterID: "m0", linkState: "connected"},
+	nodes := []valkey.ClusterNode{
+		{ID: "m0", PodName: "qtest-0", Flags: []string{"master", "fail"}, LinkState: "disconnected"},  // known but NOT fenced
+		{ID: "m1", PodName: "10.0.0.9", Flags: []string{"master", "fail"}, LinkState: "disconnected"}, // unknown name (bare IP)
+		{ID: "r0", PodName: "qtest-3", Flags: []string{"slave"}, MasterID: "m0", LinkState: "connected"},
 	}
-	got := r.recoverableShards(context.Background(), vc, "", nodes)
+	got := r.recoverableShards(context.Background(), vc, r.newClusterDialer(context.Background(), vc, ""), nodes)
 	if len(got) != 0 {
 		t.Fatalf("expected no recoverable shards (one not-fenced, one unknown name), got %d: %+v", len(got), got)
 	}

@@ -98,7 +98,7 @@ func TestSentinelRolloutHold(t *testing.T) {
 		c := fake.NewClientBuilder().WithScheme(newTestScheme(t)).WithObjects(objs...).Build()
 		r := &ValkeyClusterReconciler{Client: c}
 
-		inProgress, err := r.driveSentinelRollout(context.Background(), vc, "")
+		inProgress, err := r.driveSentinelRollout(context.Background(), vc, r.newClusterDialer(context.Background(), vc, ""))
 		if err != nil {
 			t.Fatalf("held=%v: driveSentinelRollout: %v", held, err)
 		}
@@ -140,7 +140,7 @@ func TestReplicationRolloutHold(t *testing.T) {
 		c := fake.NewClientBuilder().WithScheme(newTestScheme(t)).WithObjects(objs...).Build()
 		r := &ValkeyClusterReconciler{Client: c}
 
-		primary, inProgress, err := r.driveReplicationRollout(context.Background(), vc, "", nil)
+		primary, inProgress, err := r.driveReplicationRollout(context.Background(), vc, r.newClusterDialer(context.Background(), vc, ""), nil)
 		if err != nil {
 			t.Fatalf("held=%v: driveReplicationRollout: %v", held, err)
 		}
@@ -202,7 +202,7 @@ func TestReplicationRolloutHoldPrimaryDown(t *testing.T) {
 			c := fake.NewClientBuilder().WithScheme(newTestScheme(t)).WithObjects(objs...).Build()
 			r := &ValkeyClusterReconciler{Client: c}
 
-			primary, inProgress, err := r.driveReplicationRollout(context.Background(), vc, "", nil)
+			primary, inProgress, err := r.driveReplicationRollout(context.Background(), vc, r.newClusterDialer(context.Background(), vc, ""), nil)
 			if err != nil {
 				t.Fatalf("%s, held=%v: driveReplicationRollout: %v", tc.name, held, err)
 			}
@@ -266,7 +266,7 @@ func TestSentinelRolloutHoldNotSteady(t *testing.T) {
 			c := fake.NewClientBuilder().WithScheme(newTestScheme(t)).WithObjects(objs...).Build()
 			r := &ValkeyClusterReconciler{Client: c}
 
-			inProgress, err := r.driveSentinelRollout(context.Background(), vc, "")
+			inProgress, err := r.driveSentinelRollout(context.Background(), vc, r.newClusterDialer(context.Background(), vc, ""))
 			if err != nil {
 				t.Fatalf("%s, held=%v: driveSentinelRollout: %v", tc.name, held, err)
 			}

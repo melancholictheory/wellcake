@@ -19,6 +19,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	cachev1beta1 "github.com/melancholictheory/wellcake/api/v1beta1"
+	"github.com/melancholictheory/wellcake/internal/valkey"
 )
 
 // quorumRecoveryDownAfter is how long the operator observes a Cluster stuck in
@@ -98,7 +99,7 @@ func quorumRecoveryEnabled(vc *cachev1beta1.ValkeyCluster) bool {
 // flight; handled=false when the cluster is healthy, recovery is disabled, or
 // nothing is safely recoverable and normal reconciliation should continue.
 func (r *ValkeyClusterReconciler) maybeRecoverClusterQuorum(
-	ctx context.Context, vc *cachev1beta1.ValkeyCluster, password string,
+	ctx context.Context, vc *cachev1beta1.ValkeyCluster, dialer *clusterDialer,
 ) (ctrl.Result, bool, error) {
 	log := logf.FromContext(ctx)
 	if !vc.Status.ClusterInitialized {
@@ -113,16 +114,16 @@ func (r *ValkeyClusterReconciler) maybeRecoverClusterQuorum(
 
 	// Dial ANY reachable pod — pod-0 may itself be one of the dead primaries, so
 	// unlike surveyCluster we walk every pod until one answers.
-	c := r.dialAnyClusterPod(ctx, vc, password)
+	c := r.dialAnyClusterPod(ctx, vc, dialer)
 	if c == nil {
 		// Nothing reachable: a total outage, or the operator is partitioned from
 		// the data plane. Either way we can neither confirm state nor fence
 		// safely — do nothing and let the normal requeue retry.
 		return ctrl.Result{}, false, nil
 	}
-	defer c.close()
+	defer c.Close()
 
-	info, err := c.clusterInfoMap(ctx)
+	info, err := c.ClusterInfoMap(ctx)
 	if err != nil {
 		return ctrl.Result{}, false, nil
 	}
@@ -134,11 +135,11 @@ func (r *ValkeyClusterReconciler) maybeRecoverClusterQuorum(
 		return ctrl.Result{}, false, nil
 	}
 
-	raw, err := c.clusterNodes(ctx)
+	raw, err := c.ClusterNodes(ctx)
 	if err != nil {
 		return ctrl.Result{}, false, nil
 	}
-	nodes := parseClusterNodes(raw)
+	nodes := valkey.ParseClusterNodes(raw)
 
 	// Majority gate: intervene only when the surviving primaries are NOT a voting
 	// quorum, so gossip provably cannot promote on its own. With a quorum intact,
@@ -150,7 +151,7 @@ func (r *ValkeyClusterReconciler) maybeRecoverClusterQuorum(
 		return ctrl.Result{}, false, nil
 	}
 
-	targets := r.recoverableShards(ctx, vc, password, nodes)
+	targets := r.recoverableShards(ctx, vc, dialer, nodes)
 	if len(targets) == 0 {
 		// Stuck below quorum but nothing SAFELY recoverable right now (a shard
 		// that lost every pod needs a restore; a "down" primary still reachable
@@ -171,7 +172,7 @@ func (r *ValkeyClusterReconciler) maybeRecoverClusterQuorum(
 	// next pass (debounce already elapsed) retries immediately instead of
 	// re-waiting the whole window.
 	for _, t := range targets {
-		r.recoverShard(ctx, vc, password, c.port, t, log)
+		r.recoverShard(ctx, vc, dialer, t, log)
 	}
 
 	// Requeue quickly to observe recovery: slots re-served, cluster_state:ok, the
@@ -179,17 +180,8 @@ func (r *ValkeyClusterReconciler) maybeRecoverClusterQuorum(
 	return ctrl.Result{RequeueAfter: 5 * time.Second}, true, nil
 }
 
-// recoverShard fences one dead primary and promotes its surviving replica. It
-// re-confirms the primary is not serving RIGHT BEFORE acting (a fresh split-brain
-// guard, since the debounce window may have changed things), then fences the pod
-// and issues the takeover. Fencing (deleting the pod) precedes the takeover as
-// defence in depth: the primary is already proven not-serving, but deleting it
-// first also lets the StatefulSet re-create it — it rejoins as a replica of the
-// new primary through its retained data PVC (same node ID, it sees the higher
-// configEpoch and demotes). Per-shard errors are logged and the next reconcile
-// retries; one bad shard does not block the others.
 func (r *ValkeyClusterReconciler) recoverShard(
-	ctx context.Context, vc *cachev1beta1.ValkeyCluster, password string, port int32,
+	ctx context.Context, vc *cachev1beta1.ValkeyCluster, dialer *clusterDialer,
 	t quorumTakeoverTarget, log logr.Logger,
 ) {
 	// Fresh guards, re-evaluated right before acting because the debounce window
@@ -202,7 +194,7 @@ func (r *ValkeyClusterReconciler) recoverShard(
 			"name", vc.Name, "primary", t.primaryPod)
 		return
 	}
-	if r.primaryStillServing(ctx, vc, password, t.primaryPod) {
+	if r.primaryStillServing(ctx, vc, dialer, t.primaryPod) {
 		log.Info("quorum recovery: primary is serving again (cluster_state:ok) — aborting takeover",
 			"name", vc.Name, "primary", t.primaryPod)
 		return
@@ -217,15 +209,14 @@ func (r *ValkeyClusterReconciler) recoverShard(
 		return
 	}
 
-	rc := dialReplClient(ctx, podFQDN(vc, t.replicaPod), port, password,
-		tlsEnabled(vc), loadMTLSClientCert(ctx, r, vc), 3*time.Second)
+	rc := dialer.dialData(ctx, podFQDN(vc, t.replicaPod), 3*time.Second)
 	if rc == nil {
 		log.Error(nil, "quorum recovery: replica unreachable at takeover; will retry", "replica", t.replicaPod)
 		return
 	}
-	defer rc.close()
+	defer rc.Close()
 
-	if err := rc.clusterFailoverTakeover(ctx); err != nil {
+	if err := rc.ClusterFailoverTakeover(ctx); err != nil {
 		log.Error(err, "quorum recovery: CLUSTER FAILOVER TAKEOVER failed", "replica", t.replicaPod)
 		return
 	}
@@ -233,77 +224,54 @@ func (r *ValkeyClusterReconciler) recoverShard(
 	log.Info("quorum recovery: takeover issued", "name", vc.Name, "newPrimary", t.replicaPod)
 }
 
-// recoverableShards returns, for each down primary that is SAFE to recover, the
-// dead primary and the surviving replica to promote. A shard qualifies only when
-// ALL hold:
-//   - its primary is unhealthy in CLUSTER NODES (fail/fail?/noaddr, or a
-//     disconnected bus link);
-//   - its node name maps to a real data pod of THIS cluster — a CLUSTER NODES
-//     entry that parsed to a bare IP (no announce hostname) is never mistaken for
-//     a fenced pod of ours (its Get would 404 and look "fenced");
-//   - the primary pod is k8s-FENCED — not serving per the k8s API (missing, not
-//     Running, not Ready, or on a NotReady/absent node);
-//   - AND the primary is confirmed not serving on its data path — unreachable, or
-//     reachable but reporting cluster_state:fail (it has detected its own minority
-//     isolation and stopped serving, Valkey's built-in partition protection). A
-//     primary reachable AND reporting cluster_state:ok is genuinely serving and is
-//     refused. Requiring BOTH the k8s view and this direct check is what closes
-//     the split-brain window: k8s-dead-but-still-serving (control-plane partition)
-//     is caught by the data-path check, and briefly-unreachable-but-alive (a GC
-//     blip) is caught by the k8s view;
-//   - at least one of its replicas is reachable (the takeover target). Among
-//     reachable replicas the most up-to-date (highest slave_repl_offset) wins.
-//
-// A shard that lost every pod has no replica to promote and is skipped — it needs
-// a restore, which is out of scope for automatic recovery.
 func (r *ValkeyClusterReconciler) recoverableShards(
-	ctx context.Context, vc *cachev1beta1.ValkeyCluster, password string, nodes []clusterNode,
+	ctx context.Context, vc *cachev1beta1.ValkeyCluster, dialer *clusterDialer, nodes []valkey.ClusterNode,
 ) []quorumTakeoverTarget {
 	log := logf.FromContext(ctx)
 	known := knownDataPods(vc)
 
-	replicasByMaster := map[string][]clusterNode{}
+	replicasByMaster := map[string][]valkey.ClusterNode{}
 	for _, n := range nodes {
 		// Only real data pods of THIS cluster are eligible promotion targets —
 		// same guard the primaries get, so a bare-IP/foreign node name is never
 		// dialed as a candidate replica.
-		if !n.isMaster() && n.masterID != "" && known[n.podName] {
-			replicasByMaster[n.masterID] = append(replicasByMaster[n.masterID], n)
+		if !n.IsMaster() && n.MasterID != "" && known[n.PodName] {
+			replicasByMaster[n.MasterID] = append(replicasByMaster[n.MasterID], n)
 		}
 	}
 
 	var out []quorumTakeoverTarget
 	for _, n := range nodes {
-		if !n.isMaster() || n.isHealthy() {
+		if !n.IsMaster() || n.IsHealthy() {
 			continue // only DOWN primaries are recovery candidates
 		}
-		if n.podName == "" || !known[n.podName] {
+		if n.PodName == "" || !known[n.PodName] {
 			log.Info("quorum recovery: down primary does not map to a known data pod; skipping",
-				"name", vc.Name, "podName", n.podName)
+				"name", vc.Name, "podName", n.PodName)
 			continue
 		}
-		fenced, err := r.primaryFencedByK8s(ctx, vc, n.podName)
+		fenced, err := r.primaryFencedByK8s(ctx, vc, n.PodName)
 		if err != nil {
-			log.Error(err, "quorum recovery: could not evaluate primary liveness; skipping", "pod", n.podName)
+			log.Error(err, "quorum recovery: could not evaluate primary liveness; skipping", "pod", n.PodName)
 			continue
 		}
 		if !fenced {
 			log.Info("quorum recovery: down primary still Running+Ready per k8s — not taking over (split-brain guard)",
-				"name", vc.Name, "primary", n.podName)
+				"name", vc.Name, "primary", n.PodName)
 			continue
 		}
-		if r.primaryStillServing(ctx, vc, password, n.podName) {
+		if r.primaryStillServing(ctx, vc, dialer, n.PodName) {
 			log.Info("quorum recovery: down primary still reachable and reports cluster_state:ok — refusing takeover (split-brain guard)",
-				"name", vc.Name, "primary", n.podName)
+				"name", vc.Name, "primary", n.PodName)
 			continue
 		}
-		replica := r.pickTakeoverReplica(ctx, vc, password, replicasByMaster[n.id])
+		replica := r.pickTakeoverReplica(ctx, vc, dialer, replicasByMaster[n.ID])
 		if replica == "" {
 			log.Info("quorum recovery: down primary has no reachable replica — shard needs restore, skipping",
-				"name", vc.Name, "primary", n.podName)
+				"name", vc.Name, "primary", n.PodName)
 			continue
 		}
-		out = append(out, quorumTakeoverTarget{primaryPod: n.podName, primaryID: n.id, replicaPod: replica})
+		out = append(out, quorumTakeoverTarget{primaryPod: n.PodName, primaryID: n.ID, replicaPod: replica})
 	}
 	return out
 }
@@ -312,13 +280,13 @@ func (r *ValkeyClusterReconciler) recoverableShards(
 // "healthy" master is one not flagged fail/fail? with a connected bus link — i.e.
 // one that could still cast a failover vote. Used by the majority gate to decide
 // whether gossip still has a quorum to promote replicas on its own.
-func countMasters(nodes []clusterNode) (healthy, total int) {
+func countMasters(nodes []valkey.ClusterNode) (healthy, total int) {
 	for _, n := range nodes {
-		if !n.isMaster() {
+		if !n.IsMaster() {
 			continue
 		}
 		total++
-		if n.isHealthy() {
+		if n.IsHealthy() {
 			healthy++
 		}
 	}
@@ -332,59 +300,39 @@ func countMasters(nodes []clusterNode) (healthy, total int) {
 func knownDataPods(vc *cachev1beta1.ValkeyCluster) map[string]bool {
 	out := map[string]bool{}
 	for _, p := range clusterDataPods(vc) {
-		out[podNameFromFQDN(p.host)] = true
+		out[valkey.PodNameFromFQDN(p.host)] = true
 	}
 	return out
 }
 
-// primaryStillServing reports whether the (allegedly down) primary is OBSERVABLY
-// still serving: reachable from the operator AND reporting cluster_state:ok. That
-// is the one state a takeover must never override, so it returns true only then.
-//
-// A false result means "not observably serving", NOT a proof the process is dead:
-// unreachable (the common case — pod/node gone) and reachable-but-cluster_state
-// :fail (it detected its own minority isolation) both return false. Write safety
-// for the unreachable case does not come from this check but from Valkey's
-// minority-write-block plus the quorumRecoveryDownAfter debounce (see
-// maybeRecoverClusterQuorum); this check's job is to refuse takeover of a primary
-// that is provably still serving.
-func (r *ValkeyClusterReconciler) primaryStillServing(ctx context.Context, vc *cachev1beta1.ValkeyCluster, password, podName string) bool {
-	port := valkeyClientPort(vc)
-	c := dialReplClient(ctx, podFQDN(vc, podName), port, password,
-		tlsEnabled(vc), loadMTLSClientCert(ctx, r, vc), 2*time.Second)
+func (r *ValkeyClusterReconciler) primaryStillServing(ctx context.Context, vc *cachev1beta1.ValkeyCluster, dialer *clusterDialer, podName string) bool {
+	c := dialer.dialData(ctx, podFQDN(vc, podName), 2*time.Second)
 	if c == nil {
 		return false // unreachable → serving no one → safe to take over
 	}
-	defer c.close()
-	info, err := c.clusterInfoMap(ctx)
+	defer c.Close()
+	info, err := c.ClusterInfoMap(ctx)
 	if err != nil {
 		return false // cannot confirm it is serving → treat as not serving
 	}
 	return info["cluster_state"] == "ok"
 }
 
-// pickTakeoverReplica dials each of a dead primary's replicas and returns the pod
-// name of the reachable one with the highest replication offset — the least data
-// behind, so promoting it loses the least. A direct dial (not the gossip health
-// flag) is the authority on which replica is actually alive. Returns "" if none
-// answer.
 func (r *ValkeyClusterReconciler) pickTakeoverReplica(
-	ctx context.Context, vc *cachev1beta1.ValkeyCluster, password string, replicas []clusterNode,
+	ctx context.Context, vc *cachev1beta1.ValkeyCluster, dialer *clusterDialer, replicas []valkey.ClusterNode,
 ) string {
-	port := valkeyClientPort(vc)
 	best := ""
 	var bestOff int64 = -1
 	for _, rep := range replicas {
-		if rep.podName == "" {
+		if rep.PodName == "" {
 			continue
 		}
-		rc := dialReplClient(ctx, podFQDN(vc, rep.podName), port, password,
-			tlsEnabled(vc), loadMTLSClientCert(ctx, r, vc), 2*time.Second)
+		rc := dialer.dialData(ctx, podFQDN(vc, rep.PodName), 2*time.Second)
 		if rc == nil {
 			continue
 		}
-		info, err := rc.info(ctx)
-		rc.close()
+		info, err := rc.Info(ctx)
+		rc.Close()
 		if err != nil {
 			continue
 		}
@@ -396,7 +344,7 @@ func (r *ValkeyClusterReconciler) pickTakeoverReplica(
 		}
 		if off > bestOff {
 			bestOff = off
-			best = rep.podName
+			best = rep.PodName
 		}
 	}
 	return best
@@ -459,11 +407,9 @@ func (r *ValkeyClusterReconciler) nodeReady(ctx context.Context, name string) (b
 // nil if none answer. Unlike surveyCluster (which only tries pod-0), this walks
 // every pod so a cluster whose pod-0 is itself a dead primary can still be
 // surveyed and recovered.
-func (r *ValkeyClusterReconciler) dialAnyClusterPod(ctx context.Context, vc *cachev1beta1.ValkeyCluster, password string) *replClient {
-	port := valkeyClientPort(vc)
+func (r *ValkeyClusterReconciler) dialAnyClusterPod(ctx context.Context, vc *cachev1beta1.ValkeyCluster, dialer *clusterDialer) *valkey.Client {
 	for _, p := range clusterDataPods(vc) {
-		if c := dialReplClient(ctx, p.host, port, password,
-			tlsEnabled(vc), loadMTLSClientCert(ctx, r, vc), 2*time.Second); c != nil {
+		if c := dialer.dialData(ctx, p.host, 2*time.Second); c != nil {
 			return c
 		}
 	}

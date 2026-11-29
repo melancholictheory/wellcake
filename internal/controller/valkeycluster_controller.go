@@ -41,6 +41,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	cachev1beta1 "github.com/melancholictheory/wellcake/api/v1beta1"
+	"github.com/melancholictheory/wellcake/internal/valkey"
 )
 
 // finalizerName protects deletion until the operator has had a chance to drain
@@ -64,6 +65,9 @@ type ValkeyClusterReconciler struct {
 	// of 1 serialises the whole fleet and bottlenecks at 500+ CRs (design-review
 	// Q3/SC2). 0 falls back to 1.
 	MaxConcurrentReconciles int
+	// ValkeyDialer opens connections to Valkey and Sentinel pods. Nil defaults
+	// to valkey.Dial; tests inject a mock or RESP-server dialer here.
+	ValkeyDialer valkey.Dialer
 }
 
 // +kubebuilder:rbac:groups=cache.wellcake.io,resources=valkeyclusters,verbs=get;list;watch;create;update;patch;delete
@@ -147,13 +151,10 @@ func (r *ValkeyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{RequeueAfter: after}, nil
 	}
 
-	// Best-effort data-plane telemetry, for every topology and never fatal to a
-	// reconcile: TLS cert expiry + thread utilization from Valkey 9.1+ INFO (the
-	// collector returns immediately on older images), plus the zone co-location
-	// check, which reads node labels and so needs no particular Valkey version.
-	if pw, err := r.ensurePasswordSecret(ctx, &vc); err == nil {
-		r.collectValkeyTelemetry(ctx, &vc, pw)
-	}
+	// Best-effort zone co-location check (reads node labels, no Valkey dial).
+	// Valkey 9.1+ INFO telemetry runs inside each topology path once the
+	// per-reconcile password & dialer have been resolved, avoiding a duplicate
+	// uncached Secret GET on every reconcile.
 	r.checkZoneColocation(ctx, &vc)
 
 	switch vc.Spec.Topology {
@@ -176,6 +177,8 @@ func (r *ValkeyClusterReconciler) reconcileReplication(ctx context.Context, vc *
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("password secret: %w", err)
 	}
+	dialer := r.newClusterDialer(ctx, vc, password)
+	r.collectValkeyTelemetry(ctx, vc, dialer)
 
 	if err := r.ensureHeadlessService(ctx, vc); err != nil {
 		return ctrl.Result{}, fmt.Errorf("headless service: %w", err)
@@ -231,7 +234,7 @@ func (r *ValkeyClusterReconciler) reconcileReplication(ctx context.Context, vc *
 	primary := ""
 	requeueAfter := time.Duration(0)
 	if vc.Spec.Topology == cachev1beta1.TopologyReplication && sts.Status.ReadyReplicas > 0 && vc.Spec.ReplicateFrom == nil {
-		survey := r.surveyReplication(ctx, vc, password)
+		survey := r.surveyReplication(ctx, vc, dialer)
 		// Proactive rolling restart (ADR 0004): when opted in and a config rollout
 		// is pending (some pod is on a stale config-hash), the operator owns the
 		// rollout — roll replicas, then promote a fresh replica before deleting the
@@ -239,7 +242,7 @@ func (r *ValkeyClusterReconciler) reconcileReplication(ctx context.Context, vc *
 		// two don't fight over the primary, and requeue quickly to drive the next
 		// step. With no rollout pending this is a no-op and reactive failover runs.
 		if proactiveRolloutEnabled(vc) {
-			rp, inProgress, rerr := r.driveReplicationRollout(ctx, vc, password, survey)
+			rp, inProgress, rerr := r.driveReplicationRollout(ctx, vc, dialer, survey)
 			if rerr != nil {
 				return ctrl.Result{}, rerr
 			}
@@ -250,11 +253,11 @@ func (r *ValkeyClusterReconciler) reconcileReplication(ctx context.Context, vc *
 				return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 			}
 		}
-		primary = r.reconcileFailover(ctx, vc, password, survey)
+		primary = r.reconcileFailover(ctx, vc, dialer, survey)
 		// Manual failover request (valkey.wellcake.io/failover): promote a chosen
 		// replica once per distinct token, even if the current primary is healthy.
 		if tok := vc.Annotations[failoverAnnotation]; tok != "" && tok != vc.Status.LastFailoverToken {
-			if np := r.manualFailover(ctx, vc, password, survey, tok); np != "" {
+			if np := r.manualFailover(ctx, vc, dialer, survey, tok); np != "" {
 				primary = np
 			}
 		}
