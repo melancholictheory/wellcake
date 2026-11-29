@@ -27,6 +27,8 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+
+	cachev1beta1 "github.com/melancholictheory/wellcake/api/v1beta1"
 )
 
 func newBackupCmd() *cobra.Command {
@@ -78,7 +80,7 @@ func runBackup(ctx context.Context, out io.Writer, namespace, name string) error
 func jobFromCronJob(cj *batchv1.CronJob) *batchv1.Job {
 	labels := map[string]string{}
 	maps.Copy(labels, cj.Spec.JobTemplate.Labels)
-	labels["valkey.wellcake.io/manual-backup"] = valueTrue
+	labels[cachev1beta1.LabelManualBackup] = valueTrue
 
 	return &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{

@@ -25,7 +25,7 @@ var valkeyclusterlog = logf.Log.WithName("valkeycluster-resource")
 // acceptReplicationDurabilityRiskAnnotation lets a user opt into the
 // otherwise-rejected durable+Replication combination (AR1/EC1) by explicitly
 // acknowledging its split-brain / operator-arbitrated-failover risk.
-const acceptReplicationDurabilityRiskAnnotation = "valkey.wellcake.io/accept-replication-durability-risk"
+const acceptReplicationDurabilityRiskAnnotation = cachev1beta1.AnnotationAcceptReplicationDurability
 
 // SetupValkeyClusterWebhookWithManager registers the webhook for ValkeyCluster
 // in the manager. It captures mgr.GetClient() because the validator's main job

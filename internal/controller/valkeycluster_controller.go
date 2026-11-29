@@ -48,7 +48,7 @@ import (
 // or otherwise cleanly tear down the underlying Valkey state. For Replication
 // today this is a no-op (the StatefulSet teardown is enough); for Cluster it
 // is a hook for future graceful resharding before the last shard goes away.
-const finalizerName = "valkey.wellcake.io/cleanup"
+const finalizerName = cachev1beta1.FinalizerCleanup
 
 // ValkeyClusterReconciler reconciles a ValkeyCluster object.
 type ValkeyClusterReconciler struct {

@@ -85,7 +85,7 @@ const pvcResizeSettleTimeout = 2 * time.Minute
 
 // resizeRequestedAtAnnotation is the RFC 3339 time ensurePVCSize stamps on a
 // data PVC it expands; the rollout waits for that expansion from this time on.
-const resizeRequestedAtAnnotation = "valkey.wellcake.io/resize-requested-at"
+const resizeRequestedAtAnnotation = cachev1beta1.AnnotationResizeRequestedAt
 
 type pvcResizeState int
 

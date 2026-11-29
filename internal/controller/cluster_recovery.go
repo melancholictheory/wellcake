@@ -38,7 +38,7 @@ const quorumRecoveryDownAfter = 45 * time.Second
 // TAKEOVER can promote a replica that Valkey's replica-validity factor would
 // refuse, silently dropping acknowledged writes — a trade-off a Durable operator
 // must accept explicitly.
-const quorumTakeoverAnnotation = "valkey.wellcake.io/quorum-takeover"
+const quorumTakeoverAnnotation = cachev1beta1.AnnotationQuorumTakeover
 
 // quorumTakeoverTarget is one shard the operator will recover: the dead primary
 // to fence and the surviving replica to promote in its place.
