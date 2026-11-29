@@ -6,6 +6,42 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.16.0]
+
+### Fixed
+
+- Cluster topology Jobs (`bootstrap`, `scaleup`, `scaledown`, `reshard`, and
+  restore assembly) now mount `spec.auth.existingSecret` instead of always
+  referencing the operator-generated password Secret.
+- Cluster `reshard` Jobs, `ValkeyACL` synchronization, and Valkey telemetry
+  collection now discover pods across per-shard StatefulSets when
+  `spec.perShardWorkload: true` is enabled.
+- Cluster hibernation (`valkey.wellcake.io/hibernate: "true"`) now scales all
+  managed StatefulSets to zero, including per-shard and Sentinel StatefulSets.
+- Sentinel reconciliation now sets the `Ready` condition and
+  `status.internalEndpoint` consistently with the other topologies.
+- Replication reconciliation now propagates `ensureBackupCronJob` errors
+  instead of swallowing them.
+- Updated the stale Cluster `restoreFrom` admission warning in the validating
+  webhook.
+
+### Changed
+
+- Extracted the Valkey RESP/go-redis client and response parsers into
+  `internal/valkey` and introduced a per-reconcile `clusterDialer` that loads
+  mTLS client certificates once per reconcile instead of per pod, removing a
+  redundant uncached Secret fetch from telemetry.
+- Deduplicated Cluster one-shot Job builders, unified status condition patching
+  in `internal/controller/status.go`, split monolithic `resources.go` and
+  `sentinel.go` builders by domain, and centralized `valkey.wellcake.io/*`
+  annotation/label constants in `api/v1beta1/annotations.go`.
+- Removed global mutable telemetry and rollout timing state from the controller
+  package, simplified `cmd/main.go`, and re-enabled the `dupl` linter for
+  production code under `internal/`.
+- Updated dependencies: `k8s.io/{api,apimachinery,client-go}` to `0.35.11`,
+  `github.com/redis/go-redis/v9` to `9.24.0`, and `sigstore/cosign-installer`
+  to `4.1.4`.
+
 ## [0.15.0]
 
 ### Fixed
@@ -770,6 +806,7 @@ First public release of the operator. Highlights of the initial feature set:
 - CEL XValidation for immutable and conditional fields; config-hash-driven
   rolling restarts; version-gated Valkey 9.x resilience directives.
 
+[0.16.0]: https://github.com/melancholictheory/wellcake/releases/tag/v0.16.0
 [0.15.0]: https://github.com/melancholictheory/wellcake/releases/tag/v0.15.0
 [0.14.3]: https://github.com/melancholictheory/wellcake/releases/tag/v0.14.3
 [0.14.2]: https://github.com/melancholictheory/wellcake/releases/tag/v0.14.2
