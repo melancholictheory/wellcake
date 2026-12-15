@@ -6,6 +6,15 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.16.1]
+
+### Changed
+
+- Updated dependencies: `k8s.io/{api,apimachinery,client-go}` to `0.35.12`,
+  `github.com/redis/go-redis/v9` to `9.24.1`, `github.com/onsi/ginkgo/v2` to
+  `2.36.0`, and `github.com/onsi/gomega` to `1.45.0` (plus transitive Go
+  module updates).
+
 ## [0.16.0]
 
 ### Fixed
@@ -806,6 +815,7 @@ First public release of the operator. Highlights of the initial feature set:
 - CEL XValidation for immutable and conditional fields; config-hash-driven
   rolling restarts; version-gated Valkey 9.x resilience directives.
 
+[0.16.1]: https://github.com/melancholictheory/wellcake/releases/tag/v0.16.1
 [0.16.0]: https://github.com/melancholictheory/wellcake/releases/tag/v0.16.0
 [0.15.0]: https://github.com/melancholictheory/wellcake/releases/tag/v0.15.0
 [0.14.3]: https://github.com/melancholictheory/wellcake/releases/tag/v0.14.3
