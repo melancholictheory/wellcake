@@ -6,6 +6,15 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- The data PodDisruptionBudget now only selects StatefulSet pods
+  (`statefulset.kubernetes.io/pod-name` must exist), so it no longer picks up
+  the Job pods (backup, restore, Cluster bootstrap/scale/reshard) that carry
+  the same labels as the data pods. Once a backup had run, the PDB failed to sync with `jobs.batch does not
+  implement the scale subresource` and allowed no eviction, blocking node
+  drains.
+
 ## [0.16.1]
 
 ### Changed
