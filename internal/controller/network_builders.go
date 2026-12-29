@@ -7,6 +7,7 @@ package controller
 import (
 	cachev1beta1 "github.com/melancholictheory/wellcake/api/v1beta1"
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	policyv1 "k8s.io/api/policy/v1"
@@ -125,7 +126,15 @@ func buildPDB(vc *cachev1beta1.ValkeyCluster) *policyv1.PodDisruptionBudget {
 			Labels:    labelsFor(vc),
 		},
 		Spec: policyv1.PodDisruptionBudgetSpec{
-			Selector:       &metav1.LabelSelector{MatchLabels: labelsFor(vc)},
+			Selector: &metav1.LabelSelector{
+				MatchLabels: labelsFor(vc),
+				// Job pods (backup, restore, Cluster bootstrap/scale/reshard) carry
+				// the same labels. A PDB that selects a pod whose controller has no
+				// scale subresource fails to sync and allows no eviction at all.
+				MatchExpressions: []metav1.LabelSelectorRequirement{{
+					Key: batchv1.JobNameLabel, Operator: metav1.LabelSelectorOpDoesNotExist,
+				}},
+			},
 			MaxUnavailable: &maxU,
 		},
 	}
@@ -133,9 +142,9 @@ func buildPDB(vc *cachev1beta1.ValkeyCluster) *policyv1.PodDisruptionBudget {
 		// The Sentinel pods carry the same labels as the data pods (and the
 		// StatefulSet selectors are immutable), so leave them out by pod name.
 		// They get their own budget from buildSentinelPDB.
-		pdb.Spec.Selector.MatchExpressions = []metav1.LabelSelectorRequirement{{
+		pdb.Spec.Selector.MatchExpressions = append(pdb.Spec.Selector.MatchExpressions, metav1.LabelSelectorRequirement{
 			Key: appsv1.StatefulSetPodNameLabel, Operator: metav1.LabelSelectorOpNotIn, Values: names,
-		}}
+		})
 	}
 	if spec := vc.Spec.PodDisruptionBudget; spec != nil {
 		if spec.MinAvailable != nil {

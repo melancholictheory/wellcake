@@ -1215,6 +1215,43 @@ func TestSetConditionReadinessContract(t *testing.T) {
 	}
 }
 
+// Job pods carry the data pod labels. If the data PDB selects them, the
+// disruption controller cannot compute the expected pod count (a Job has no
+// scale subresource), the PDB fails to sync and no data pod can be evicted.
+func TestDataPDBSkipsJobPods(t *testing.T) {
+	for _, topology := range []cachev1beta1.Topology{cachev1beta1.TopologyReplication, cachev1beta1.TopologySentinel} {
+		t.Run(string(topology), func(t *testing.T) {
+			vc := minimalCR()
+			vc.Spec.Topology = topology
+			if topology == cachev1beta1.TopologySentinel {
+				vc.Spec.Sentinel = &cachev1beta1.SentinelSpec{Replicas: 3, Quorum: 2}
+			}
+			vc.Spec.Backup = &cachev1beta1.BackupSpec{
+				Enabled:  true,
+				Schedule: "0 3 * * *",
+				S3:       &cachev1beta1.S3Spec{Bucket: "b", Region: "r", CredentialsSecret: "s"},
+			}
+			sel, err := metav1.LabelSelectorAsSelector(buildPDB(vc).Spec.Selector)
+			if err != nil {
+				t.Fatalf("PDB selector: %v", err)
+			}
+
+			dataPod := labels.Set{appsv1.StatefulSetPodNameLabel: vc.Name + "-0"}
+			maps.Copy(dataPod, buildStatefulSet(vc, "h", false).Spec.Template.Labels)
+			if !sel.Matches(dataPod) {
+				t.Errorf("data PDB does not select data pod %v", dataPod)
+			}
+
+			// The Job controller adds the job-name labels to the pods it creates.
+			jobPod := labels.Set{batchv1.JobNameLabel: "test-backup-1", "job-name": "test-backup-1"}
+			maps.Copy(jobPod, buildBackupCronJob(vc, "test-backup").Spec.JobTemplate.Spec.Template.Labels)
+			if sel.Matches(jobPod) {
+				t.Errorf("data PDB selects backup Job pod %v", jobPod)
+			}
+		})
+	}
+}
+
 func TestBuildPDBHonoursSpec(t *testing.T) {
 	vc := minimalCR()
 	vc.Spec.Replicas = 3
