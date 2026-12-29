@@ -7,7 +7,6 @@ package controller
 import (
 	cachev1beta1 "github.com/melancholictheory/wellcake/api/v1beta1"
 	appsv1 "k8s.io/api/apps/v1"
-	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	policyv1 "k8s.io/api/policy/v1"
@@ -130,9 +129,11 @@ func buildPDB(vc *cachev1beta1.ValkeyCluster) *policyv1.PodDisruptionBudget {
 				MatchLabels: labelsFor(vc),
 				// Job pods (backup, restore, Cluster bootstrap/scale/reshard) carry
 				// the same labels. A PDB that selects a pod whose controller has no
-				// scale subresource fails to sync and allows no eviction at all.
+				// scale subresource fails to sync and allows no eviction at all, so
+				// keep to StatefulSet pods: the StatefulSet controller sets this label
+				// on every pod it creates.
 				MatchExpressions: []metav1.LabelSelectorRequirement{{
-					Key: batchv1.JobNameLabel, Operator: metav1.LabelSelectorOpDoesNotExist,
+					Key: appsv1.StatefulSetPodNameLabel, Operator: metav1.LabelSelectorOpExists,
 				}},
 			},
 			MaxUnavailable: &maxU,

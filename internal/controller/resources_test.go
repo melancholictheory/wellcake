@@ -1219,10 +1219,23 @@ func TestSetConditionReadinessContract(t *testing.T) {
 // disruption controller cannot compute the expected pod count (a Job has no
 // scale subresource), the PDB fails to sync and no data pod can be evicted.
 func TestDataPDBSkipsJobPods(t *testing.T) {
-	for _, topology := range []cachev1beta1.Topology{cachev1beta1.TopologyReplication, cachev1beta1.TopologySentinel} {
-		t.Run(string(topology), func(t *testing.T) {
+	cases := []struct {
+		name      string
+		topology  cachev1beta1.Topology
+		podLabels map[string]string
+	}{
+		{name: "Replication", topology: cachev1beta1.TopologyReplication},
+		{name: "Sentinel", topology: cachev1beta1.TopologySentinel},
+		// spec.podLabels may set the Job label: data pods must stay protected.
+		{name: "Sentinel/podLabels", topology: cachev1beta1.TopologySentinel,
+			podLabels: map[string]string{batchv1.JobNameLabel: "custom"}},
+	}
+	for _, tc := range cases {
+		topology := tc.topology
+		t.Run(tc.name, func(t *testing.T) {
 			vc := minimalCR()
 			vc.Spec.Topology = topology
+			vc.Spec.PodLabels = tc.podLabels
 			if topology == cachev1beta1.TopologySentinel {
 				vc.Spec.Sentinel = &cachev1beta1.SentinelSpec{Replicas: 3, Quorum: 2}
 			}
